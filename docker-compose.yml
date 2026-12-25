@@ -1,0 +1,15 @@
+services:
+  chaski-relay:
+    image: ghcr.io/hnasheralneam/chaski-relay:latest
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      CHASKI_RELAY_NAME: "${CHASKI_RELAY_NAME:-Chaski Group}"
+      CHASKI_RELAY_PUBLIC_URL: "${CHASKI_RELAY_PUBLIC_URL:-http://localhost:8090}"
+      CHASKI_RELAY_ADMIN_TOKEN: "${CHASKI_RELAY_ADMIN_TOKEN:-}"
+    volumes:
+      - relay_data:/data
+
+volumes:
+  relay_data:
