@@ -1,0 +1,778 @@
+package relay
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"chaski-relay/pkg/proto"
+
+	_ "modernc.org/sqlite"
+)
+
+type ServerInfo struct {
+	ID          string
+	Name        string
+	Fingerprint string
+	PrivKey     ed25519.PrivateKey
+}
+
+type InviteOpts struct {
+	MaxUses      int
+	ExpiresIn    time.Duration
+	ExternalUser string
+	DisplayName  string
+	Roles        []string
+}
+
+type Store struct {
+	db      *sql.DB
+	dataDir string
+	mu      sync.RWMutex
+	info    ServerInfo
+}
+
+func OpenStore(dataDir, defaultName string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Join(dataDir, "blobs"), 0o700); err != nil {
+		return nil, err
+	}
+	dbPath := filepath.Join(dataDir, "relay.db")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // SQLite single-writer simplicity
+	if err := migrate(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	info, err := ensureMeta(db, defaultName)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{db: db, dataDir: dataDir, info: info}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Info() ServerInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.info
+}
+func (s *Store) DataDir() string { return s.dataDir }
+
+// SetServerName updates the server display name in memory and SQLite.
+func (s *Store) SetServerName(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	if _, err := s.db.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES('server_name', ?)`, name); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.info.Name = name
+	s.mu.Unlock()
+	return nil
+}
+
+func migrate(db *sql.DB) error {
+	const schema = `
+CREATE TABLE IF NOT EXISTS meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invites (
+	code TEXT PRIMARY KEY,
+	max_uses INTEGER NOT NULL DEFAULT 0,
+	uses INTEGER NOT NULL DEFAULT 0,
+	expires_at TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	external_user TEXT NOT NULL DEFAULT '',
+	display_name TEXT NOT NULL DEFAULT '',
+	roles_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS members (
+	id TEXT PRIMARY KEY,
+	pub_key TEXT NOT NULL UNIQUE,
+	display_name TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'member',
+	joined_at TEXT NOT NULL,
+	banned_at TEXT NOT NULL DEFAULT '',
+	external_user TEXT NOT NULL DEFAULT '',
+	roles_json TEXT NOT NULL DEFAULT '[]',
+	verified INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS channels (
+	id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL,
+	name TEXT NOT NULL,
+	dm_pair TEXT NOT NULL DEFAULT '',
+	role_scope TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_dm_pair ON channels(dm_pair) WHERE dm_pair != '';
+CREATE TABLE IF NOT EXISTS messages (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+	sender_id TEXT NOT NULL,
+	sender_name TEXT NOT NULL,
+	sender_type TEXT NOT NULL,
+	body TEXT NOT NULL,
+	attachments_json TEXT NOT NULL DEFAULT '[]',
+	reply_to INTEGER NOT NULL DEFAULT 0,
+	hop_count INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages(channel_id, seq);
+CREATE TABLE IF NOT EXISTS channel_reads (
+	member_id TEXT NOT NULL,
+	channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+	last_read_seq INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (member_id, channel_id)
+);
+CREATE TABLE IF NOT EXISTS attachments (
+	id TEXT PRIMARY KEY,
+	uploader_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	content_type TEXT NOT NULL,
+	size INTEGER NOT NULL,
+	created_at TEXT NOT NULL
+);
+`
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	// Idempotent column migrations for existing databases.
+	alters := []string{
+		`ALTER TABLE invites ADD COLUMN external_user TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE invites ADD COLUMN display_name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE invites ADD COLUMN roles_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE members ADD COLUMN external_user TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE members ADD COLUMN roles_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE members ADD COLUMN verified INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channels ADD COLUMN role_scope TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'`,
+	}
+	for _, stmt := range alters {
+		_, _ = db.Exec(stmt)
+	}
+	return nil
+}
+
+func ensureMeta(db *sql.DB, defaultName string) (ServerInfo, error) {
+	if strings.TrimSpace(defaultName) == "" {
+		defaultName = "Chaski Group"
+	}
+	get := func(k string) (string, error) {
+		var v string
+		err := db.QueryRow(`SELECT value FROM meta WHERE key = ?`, k).Scan(&v)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return v, err
+	}
+	set := func(k, v string) error {
+		_, err := db.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)`, k, v)
+		return err
+	}
+	id, err := get("server_id")
+	if err != nil {
+		return ServerInfo{}, err
+	}
+	if id == "" {
+		id = randomToken(12)
+		if err := set("server_id", id); err != nil {
+			return ServerInfo{}, err
+		}
+	}
+	name, err := get("server_name")
+	if err != nil {
+		return ServerInfo{}, err
+	}
+	if name == "" {
+		name = defaultName
+		if err := set("server_name", name); err != nil {
+			return ServerInfo{}, err
+		}
+	}
+	rawKey, err := get("server_privkey")
+	if err != nil {
+		return ServerInfo{}, err
+	}
+	var priv ed25519.PrivateKey
+	if rawKey == "" {
+		_, priv, err = ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return ServerInfo{}, err
+		}
+		if err := set("server_privkey", proto.EncodeKey(priv)); err != nil {
+			return ServerInfo{}, err
+		}
+	} else {
+		b, err := proto.DecodeKey(rawKey)
+		if err != nil || len(b) != ed25519.PrivateKeySize {
+			return ServerInfo{}, errors.New("corrupt server_privkey")
+		}
+		priv = ed25519.PrivateKey(b)
+	}
+	// Ensure default #general channel exists.
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM channels WHERE kind = 'channel'`).Scan(&count); err != nil {
+		return ServerInfo{}, err
+	}
+	if count == 0 {
+		_, err = db.Exec(`INSERT INTO channels(id, kind, name, created_at) VALUES('general', 'channel', 'general', ?)`,
+			time.Now().UTC().Format(time.RFC3339Nano))
+		if err != nil {
+			return ServerInfo{}, err
+		}
+	}
+	fp := proto.PeerID(priv.Public().(ed25519.PublicKey))
+	return ServerInfo{ID: id, Name: name, Fingerprint: fp, PrivKey: priv}, nil
+}
+
+func randomToken(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func normalizeRoles(roles []string) []string {
+	seen := make(map[string]struct{}, len(roles))
+	var out []string
+	for _, r := range roles {
+		r = strings.ToLower(strings.TrimSpace(r))
+		if r == "" {
+			continue
+		}
+		if _, ok := seen[r]; ok {
+			continue
+		}
+		seen[r] = struct{}{}
+		out = append(out, r)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func marshalStringSlice(xs []string) string {
+	if len(xs) == 0 {
+		return "[]"
+	}
+	b, _ := json.Marshal(xs)
+	return string(b)
+}
+
+func unmarshalStringSlice(raw string) []string {
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	var out []string
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}
+
+func (s *Store) CreateInvite(maxUses int, expiresIn time.Duration) (string, error) {
+	return s.CreateInviteWithOpts(InviteOpts{MaxUses: maxUses, ExpiresIn: expiresIn})
+}
+
+func (s *Store) CreateInviteWithOpts(opts InviteOpts) (string, error) {
+	code := randomToken(18)
+	var exp string
+	if opts.ExpiresIn > 0 {
+		exp = time.Now().UTC().Add(opts.ExpiresIn).Format(time.RFC3339Nano)
+	}
+	rolesJSON := marshalStringSlice(normalizeRoles(opts.Roles))
+	_, err := s.db.Exec(
+		`INSERT INTO invites(code, max_uses, uses, expires_at, created_at, external_user, display_name, roles_json) VALUES(?, ?, 0, ?, ?, ?, ?, ?)`,
+		code, opts.MaxUses, exp, time.Now().UTC().Format(time.RFC3339Nano),
+		strings.TrimSpace(opts.ExternalUser), strings.TrimSpace(opts.DisplayName), rolesJSON,
+	)
+	return code, err
+}
+
+func (s *Store) CountMembers() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM members`).Scan(&n)
+	return n, err
+}
+
+// UpsertMember authenticates an existing member or admits a new one with a valid invite code.
+func (s *Store) UpsertMember(pub ed25519.PublicKey, displayName, inviteCode string) (proto.Member, bool, error) {
+	id := proto.PeerID(pub)
+	pubStr := proto.EncodeKey(pub)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return proto.Member{}, false, err
+	}
+	defer tx.Rollback()
+
+	var existing proto.Member
+	var banned, rolesJSON string
+	var verified int
+	err = tx.QueryRow(`SELECT id, display_name, role, banned_at, external_user, roles_json, verified FROM members WHERE id = ?`, id).
+		Scan(&existing.ID, &existing.DisplayName, &existing.Role, &banned, &existing.ExternalUser, &rolesJSON, &verified)
+	if err == nil {
+		if banned != "" {
+			return proto.Member{}, false, errors.New("member is banned")
+		}
+		existing.Roles = unmarshalStringSlice(rolesJSON)
+		existing.Verified = verified != 0
+		// Only allow self-chosen display_name updates if the member is not org-verified.
+		if !existing.Verified && displayName != "" && displayName != existing.DisplayName {
+			if _, err := tx.Exec(`UPDATE members SET display_name = ? WHERE id = ?`, displayName, id); err != nil {
+				return proto.Member{}, false, err
+			}
+			existing.DisplayName = displayName
+		}
+		return existing, false, tx.Commit()
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return proto.Member{}, false, err
+	}
+
+	if strings.TrimSpace(inviteCode) == "" {
+		return proto.Member{}, false, errors.New("invite code required to join")
+	}
+	var maxUses, uses int
+	var expiresAt, extUser, invDisplay, invRolesJSON string
+	err = tx.QueryRow(`SELECT max_uses, uses, expires_at, external_user, display_name, roles_json FROM invites WHERE code = ?`, inviteCode).
+		Scan(&maxUses, &uses, &expiresAt, &extUser, &invDisplay, &invRolesJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return proto.Member{}, false, errors.New("invalid invite code")
+	}
+	if err != nil {
+		return proto.Member{}, false, err
+	}
+	if maxUses > 0 && uses >= maxUses {
+		return proto.Member{}, false, errors.New("invite code has reached its limit")
+	}
+	if expiresAt != "" {
+		if t, err := time.Parse(time.RFC3339Nano, expiresAt); err == nil && time.Now().UTC().After(t) {
+			return proto.Member{}, false, errors.New("invite code has expired")
+		}
+	}
+	if _, err := tx.Exec(`UPDATE invites SET uses = uses + 1 WHERE code = ?`, inviteCode); err != nil {
+		return proto.Member{}, false, err
+	}
+
+	var memberCount int
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM members`).Scan(&memberCount)
+	role := "member"
+	if memberCount == 0 && extUser == "" {
+		role = "admin"
+	}
+	verified = 0
+	if extUser != "" {
+		verified = 1
+		if invDisplay != "" {
+			displayName = invDisplay
+		}
+	}
+	m := proto.Member{
+		ID:           id,
+		DisplayName:  displayName,
+		Role:         role,
+		Verified:     verified != 0,
+		ExternalUser: extUser,
+		Roles:        unmarshalStringSlice(invRolesJSON),
+	}
+	_, err = tx.Exec(
+		`INSERT INTO members(id, pub_key, display_name, role, joined_at, external_user, roles_json, verified) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, pubStr, m.DisplayName, m.Role, time.Now().UTC().Format(time.RFC3339Nano),
+		m.ExternalUser, marshalStringSlice(m.Roles), verified,
+	)
+	if err != nil {
+		return proto.Member{}, false, err
+	}
+	return m, true, tx.Commit()
+}
+
+// SyncMember updates a managed member's verified display name and roles by external_user.
+// Returns the affected member IDs (if the user has already joined).
+func (s *Store) SyncMember(externalUser, displayName string, roles []string) ([]string, error) {
+	externalUser = strings.TrimSpace(externalUser)
+	if externalUser == "" {
+		return nil, errors.New("external_user is required")
+	}
+	norm := normalizeRoles(roles)
+	rolesJSON := marshalStringSlice(norm)
+	if displayName = strings.TrimSpace(displayName); displayName != "" {
+		_, err := s.db.Exec(`UPDATE members SET display_name = ?, roles_json = ?, verified = 1 WHERE external_user = ? AND banned_at = ''`,
+			displayName, rolesJSON, externalUser)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		_, err := s.db.Exec(`UPDATE members SET roles_json = ?, verified = 1 WHERE external_user = ? AND banned_at = ''`,
+			rolesJSON, externalUser)
+		if err != nil {
+			return nil, err
+		}
+	}
+	rows, err := s.db.Query(`SELECT id FROM members WHERE external_user = ? AND banned_at = ''`, externalUser)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	return ids, rows.Err()
+}
+
+// RevokeMember bans a member by member ID or external_user and returns all revoked member IDs.
+func (s *Store) RevokeMember(idOrExternal string) ([]string, error) {
+	idOrExternal = strings.TrimSpace(idOrExternal)
+	if idOrExternal == "" {
+		return nil, errors.New("member id required")
+	}
+	rows, err := s.db.Query(`SELECT id FROM members WHERE (id = ? OR external_user = ?) AND banned_at = ''`, idOrExternal, idOrExternal)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	_ = rows.Close()
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err = s.db.Exec(`UPDATE members SET banned_at = ? WHERE id = ? OR external_user = ?`, now, idOrExternal, idOrExternal)
+	return ids, err
+}
+
+func (s *Store) ListMembers() ([]proto.Member, error) {
+	rows, err := s.db.Query(`SELECT id, display_name, role, external_user, roles_json, verified FROM members WHERE banned_at = '' ORDER BY display_name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []proto.Member
+	for rows.Next() {
+		var m proto.Member
+		var rolesJSON string
+		var verified int
+		if err := rows.Scan(&m.ID, &m.DisplayName, &m.Role, &m.ExternalUser, &rolesJSON, &verified); err != nil {
+			return nil, err
+		}
+		m.Roles = unmarshalStringSlice(rolesJSON)
+		m.Verified = verified != 0
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) memberRoles(memberID string) (string, []string, error) {
+	var role, rolesJSON string
+	err := s.db.QueryRow(`SELECT role, roles_json FROM members WHERE id = ? AND banned_at = ''`, memberID).Scan(&role, &rolesJSON)
+	if err != nil {
+		return "", nil, err
+	}
+	return role, unmarshalStringSlice(rolesJSON), nil
+}
+
+func canAccessRoleScope(roleScope, memberRole string, memberRoles []string) bool {
+	if roleScope == "" {
+		return true
+	}
+	if memberRole == "admin" {
+		return true
+	}
+	return slices.Contains(memberRoles, strings.ToLower(roleScope))
+}
+
+func (s *Store) ListChannelsFor(memberID string) ([]proto.Channel, error) {
+	members, err := s.ListMembers()
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]string, len(members))
+	var mRole string
+	var mRoles []string
+	for _, m := range members {
+		names[m.ID] = m.DisplayName
+		if m.ID == memberID {
+			mRole = m.Role
+			mRoles = m.Roles
+		}
+	}
+	rows, err := s.db.Query(`
+		SELECT c.id, c.kind, c.name, c.dm_pair, c.role_scope,
+		       COALESCE((SELECT MAX(seq) FROM messages WHERE channel_id = c.id), 0),
+		       COALESCE((SELECT last_read_seq FROM channel_reads WHERE member_id = ? AND channel_id = c.id), 0),
+		       (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id AND m.sender_id != ?
+		          AND m.seq > COALESCE((SELECT last_read_seq FROM channel_reads WHERE member_id = ? AND channel_id = c.id), 0))
+		FROM channels c
+		ORDER BY c.kind, c.name`, memberID, memberID, memberID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []proto.Channel
+	for rows.Next() {
+		var c proto.Channel
+		var dmPair string
+		if err := rows.Scan(&c.ID, &c.Kind, &c.Name, &dmPair, &c.RoleScope, &c.LastSeq, &c.LastReadSeq, &c.UnreadCount); err != nil {
+			return nil, err
+		}
+		if c.Kind == "dm" {
+			parts := strings.Split(dmPair, ":")
+			if len(parts) != 2 || (parts[0] != memberID && parts[1] != memberID) {
+				continue
+			}
+			peerID := parts[0]
+			if peerID == memberID {
+				peerID = parts[1]
+			}
+			c.PeerID = peerID
+			c.PeerName = names[peerID]
+			if c.PeerName == "" {
+				c.PeerName = peerID
+			}
+			c.Name = c.PeerName
+		} else if !canAccessRoleScope(c.RoleScope, mRole, mRoles) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateChannel(name string) (proto.Channel, error) {
+	return s.CreateScopedChannel(name, "")
+}
+
+func (s *Store) CreateScopedChannel(name, roleScope string) (proto.Channel, error) {
+	slug := strings.ToLower(strings.TrimSpace(name))
+	slug = strings.TrimPrefix(slug, "#")
+	if slug == "" || len(slug) > 48 || strings.ContainsAny(slug, " /\\:") {
+		return proto.Channel{}, errors.New("channel name must be 1-48 chars with no spaces or slashes")
+	}
+	roleScope = strings.ToLower(strings.TrimSpace(roleScope))
+	id := slug
+	_, err := s.db.Exec(`INSERT INTO channels(id, kind, name, role_scope, created_at) VALUES(?, 'channel', ?, ?, ?)`,
+		id, slug, roleScope, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return proto.Channel{}, fmt.Errorf("create channel %q: %w", slug, err)
+	}
+	return proto.Channel{ID: id, Kind: "channel", Name: slug, RoleScope: roleScope}, nil
+}
+
+// SyncRoleChannels idempotently ensures a role-scoped channel exists for each role name.
+func (s *Store) SyncRoleChannels(roles []string) ([]proto.Channel, error) {
+	var created []proto.Channel
+	for _, r := range normalizeRoles(roles) {
+		slug := strings.Map(func(c rune) rune {
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+				return c
+			}
+			if c == ' ' {
+				return '-'
+			}
+			return -1
+		}, r)
+		slug = strings.Trim(slug, "-_")
+		if slug == "" || slug == "general" || len(slug) > 48 {
+			continue
+		}
+		var exists int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM channels WHERE id = ?`, slug).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if exists > 0 {
+			_, _ = s.db.Exec(`UPDATE channels SET role_scope = ? WHERE id = ? AND kind = 'channel'`, r, slug)
+			continue
+		}
+		ch, err := s.CreateScopedChannel(slug, r)
+		if err == nil {
+			created = append(created, ch)
+		}
+	}
+	return created, nil
+}
+
+func (s *Store) OpenDM(memberA, memberB string) (proto.Channel, bool, error) {
+	if memberA == memberB {
+		return proto.Channel{}, false, errors.New("cannot open DM with yourself")
+	}
+	var peerName string
+	if err := s.db.QueryRow(`SELECT display_name FROM members WHERE id = ? AND banned_at = ''`, memberB).Scan(&peerName); err != nil {
+		return proto.Channel{}, false, errors.New("peer not found")
+	}
+	pair := []string{memberA, memberB}
+	sort.Strings(pair)
+	dmPair := pair[0] + ":" + pair[1]
+
+	var id string
+	err := s.db.QueryRow(`SELECT id FROM channels WHERE dm_pair = ?`, dmPair).Scan(&id)
+	if err == nil {
+		return proto.Channel{ID: id, Kind: "dm", Name: peerName, PeerID: memberB, PeerName: peerName}, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return proto.Channel{}, false, err
+	}
+	id = "dm_" + randomToken(9)
+	_, err = s.db.Exec(`INSERT INTO channels(id, kind, name, dm_pair, created_at) VALUES(?, 'dm', ?, ?, ?)`,
+		id, dmPair, dmPair, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return proto.Channel{}, false, err
+	}
+	return proto.Channel{ID: id, Kind: "dm", Name: peerName, PeerID: memberB, PeerName: peerName}, true, nil
+}
+
+// CanAccessChannel checks whether memberID can read/post in channelID.
+// Returns (allowed, dmPair, roleScope, error).
+func (s *Store) CanAccessChannel(channelID, memberID string) (bool, string, string, error) {
+	var kind, dmPair, roleScope string
+	err := s.db.QueryRow(`SELECT kind, dm_pair, role_scope FROM channels WHERE id = ?`, channelID).Scan(&kind, &dmPair, &roleScope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", "", nil
+	}
+	if err != nil {
+		return false, "", "", err
+	}
+	if kind == "channel" {
+		if roleScope == "" {
+			return true, "", "", nil
+		}
+		mRole, mRoles, err := s.memberRoles(memberID)
+		if err != nil {
+			return false, "", "", nil
+		}
+		return canAccessRoleScope(roleScope, mRole, mRoles), "", roleScope, nil
+	}
+	parts := strings.Split(dmPair, ":")
+	if len(parts) == 2 && (parts[0] == memberID || parts[1] == memberID) {
+		return true, dmPair, "", nil
+	}
+	return false, "", "", nil
+}
+
+func (s *Store) MarkRead(memberID, channelID string, seq int64) error {
+	if seq <= 0 {
+		return nil
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO channel_reads(member_id, channel_id, last_read_seq) VALUES(?, ?, ?)
+		ON CONFLICT(member_id, channel_id) DO UPDATE SET last_read_seq = MAX(last_read_seq, excluded.last_read_seq)`,
+		memberID, channelID, seq)
+	return err
+}
+
+func (s *Store) SaveAttachment(uploaderID, name, contentType string, data []byte) (proto.Attachment, error) {
+	if len(data) == 0 || len(data) > proto.MaxAttachmentBytes {
+		return proto.Attachment{}, fmt.Errorf("attachment must be 1..%d bytes", proto.MaxAttachmentBytes)
+	}
+	name = filepath.Base(strings.TrimSpace(name))
+	if name == "" || name == "." || name == "/" {
+		name = "file"
+	}
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	id := randomToken(16)
+	if err := os.WriteFile(filepath.Join(s.dataDir, "blobs", id), data, 0o600); err != nil {
+		return proto.Attachment{}, err
+	}
+	att := proto.Attachment{ID: id, Name: name, ContentType: contentType, Size: int64(len(data))}
+	_, err := s.db.Exec(`INSERT INTO attachments(id, uploader_id, name, content_type, size, created_at) VALUES(?, ?, ?, ?, ?, ?)`,
+		att.ID, uploaderID, att.Name, att.ContentType, att.Size, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		_ = os.Remove(filepath.Join(s.dataDir, "blobs", id))
+		return proto.Attachment{}, err
+	}
+	return att, nil
+}
+
+func (s *Store) GetAttachment(id string) (proto.Attachment, []byte, error) {
+	if id == "" || strings.ContainsAny(id, "/\\.") {
+		return proto.Attachment{}, nil, sql.ErrNoRows
+	}
+	var att proto.Attachment
+	err := s.db.QueryRow(`SELECT id, name, content_type, size FROM attachments WHERE id = ?`, id).
+		Scan(&att.ID, &att.Name, &att.ContentType, &att.Size)
+	if err != nil {
+		return proto.Attachment{}, nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(s.dataDir, "blobs", id))
+	return att, data, err
+}
+
+func (s *Store) AppendMessage(m proto.Message) (proto.Message, error) {
+	now := time.Now().UTC()
+	attJSON := "[]"
+	if len(m.Attachments) > 0 {
+		if len(m.Attachments) > proto.MaxAttachmentsMsg {
+			m.Attachments = m.Attachments[:proto.MaxAttachmentsMsg]
+		}
+		b, _ := json.Marshal(m.Attachments)
+		attJSON = string(b)
+	}
+	res, err := s.db.Exec(
+		`INSERT INTO messages(channel_id, sender_id, sender_name, sender_type, body, attachments_json, reply_to, hop_count, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ChannelID, m.SenderID, m.SenderName, m.SenderType, m.Body, attJSON, m.ReplyTo, m.HopCount, now.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return proto.Message{}, err
+	}
+	seq, err := res.LastInsertId()
+	if err != nil {
+		return proto.Message{}, err
+	}
+	m.Seq = seq
+	m.CreatedAt = now
+	_ = s.MarkRead(m.SenderID, m.ChannelID, seq)
+	return m, nil
+}
+
+func (s *Store) ListMessages(channelID string, afterSeq int64, limit int) ([]proto.Message, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.db.Query(
+		`SELECT seq, channel_id, sender_id, sender_name, sender_type, body, attachments_json, reply_to, hop_count, created_at
+		 FROM messages WHERE channel_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
+		channelID, afterSeq, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []proto.Message
+	for rows.Next() {
+		var m proto.Message
+		var attJSON, ts string
+		if err := rows.Scan(&m.Seq, &m.ChannelID, &m.SenderID, &m.SenderName, &m.SenderType, &m.Body, &attJSON, &m.ReplyTo, &m.HopCount, &ts); err != nil {
+			return nil, err
+		}
+		if attJSON != "" && attJSON != "[]" {
+			_ = json.Unmarshal([]byte(attJSON), &m.Attachments)
+		}
+		m.CreatedAt, _ = time.Parse(time.RFC3339Nano, ts)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}

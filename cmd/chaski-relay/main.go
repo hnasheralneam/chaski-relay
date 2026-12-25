@@ -11,8 +11,8 @@ import (
 	"syscall"
 	"time"
 
-	"chaski-relay/internal/proto"
-	"chaski-relay/internal/relay"
+	"chaski-relay/pkg/proto"
+	"chaski-relay/pkg/relay"
 )
 
 var version = "dev"

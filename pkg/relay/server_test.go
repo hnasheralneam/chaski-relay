@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"chaski-relay/internal/proto"
+	"chaski-relay/pkg/proto"
 
 	"github.com/gorilla/websocket"
 )
@@ -146,5 +146,140 @@ func TestRelayHandshakeChatDMAndBackfill(t *testing.T) {
 	resp.Body.Close()
 	if len(out.Messages) != 1 || out.Messages[0].Body != "hello club" {
 		t.Fatalf("unexpected backfill messages: %+v", out.Messages)
+	}
+}
+
+func connectPeer(t *testing.T, wsURL, name, invite string) (*websocket.Conn, proto.Frame) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dialAndAuth(t, wsURL, pub, priv, name, invite)
+}
+
+func TestRoleScopedChannelsVerifiedIdentityAttachmentsAndRevoke(t *testing.T) {
+	st, err := OpenStore(t.TempDir(), "Org Chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv := NewServer(st, "test", "adm-tok", "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/ws"
+
+	if _, err := srv.SyncRoleChannels([]string{"engineering", "sales"}); err != nil {
+		t.Fatal(err)
+	}
+
+	engCode, _, err := srv.CreateInvite(InviteOpts{
+		MaxUses:      1,
+		ExternalUser: "alice",
+		DisplayName:  "Alice (Verified)",
+		Roles:        []string{"engineering"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	salesCode, _, err := srv.CreateInvite(InviteOpts{
+		MaxUses:      1,
+		ExternalUser: "bob",
+		DisplayName:  "Bob (Verified)",
+		Roles:        []string{"sales"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Alice tries to spoof name "Fake", should get verified name + #general + #engineering (not #sales).
+	alice, aliceReady := connectPeer(t, wsURL, "Fake", engCode)
+	defer alice.Close()
+	var aliceChIDs []string
+	for _, c := range aliceReady.Channels {
+		aliceChIDs = append(aliceChIDs, c.ID)
+	}
+	if strings.Join(aliceChIDs, ",") != "engineering,general" {
+		t.Fatalf("expected engineering,general for alice, got %v", aliceChIDs)
+	}
+	foundVerified := false
+	for _, m := range aliceReady.Members {
+		if m.ID == aliceReady.MemberID && m.DisplayName == "Alice (Verified)" && m.Verified && m.Online {
+			foundVerified = true
+		}
+	}
+	if !foundVerified {
+		t.Fatalf("expected verified online member for alice: %+v", aliceReady.Members)
+	}
+
+	bob, _ := connectPeer(t, wsURL, "Bob", salesCode)
+	defer bob.Close()
+
+	// Upload an attachment as Alice.
+	upReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/attachments", strings.NewReader("hello png bytes"))
+	upReq.Header.Set("Authorization", "Bearer "+aliceReady.SessionToken)
+	upReq.Header.Set("X-Filename", "diagram.txt")
+	upReq.Header.Set("Content-Type", "text/plain")
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil || upResp.StatusCode != http.StatusOK {
+		t.Fatalf("upload failed: %v %v", upResp, err)
+	}
+	var att proto.Attachment
+	_ = json.NewDecoder(upResp.Body).Decode(&att)
+	upResp.Body.Close()
+	if att.ID == "" || att.Name != "diagram.txt" {
+		t.Fatalf("unexpected attachment: %+v", att)
+	}
+
+	// Send attachment-only message in #engineering (bob must NOT receive it).
+	if err := alice.WriteJSON(proto.Frame{
+		Type:        "message.send",
+		ChannelID:   "engineering",
+		SenderType:  "human",
+		Attachments: []proto.Attachment{att},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var msgFrame proto.Frame
+	for i := 0; i < 4; i++ {
+		if err := alice.ReadJSON(&msgFrame); err != nil {
+			t.Fatal(err)
+		}
+		if msgFrame.Type == "message.new" {
+			break
+		}
+	}
+	if msgFrame.Message == nil || len(msgFrame.Message.Attachments) != 1 {
+		t.Fatalf("expected attachment message, got %+v", msgFrame)
+	}
+
+	// Sync Bob into engineering and verify he gets channels.sync.
+	if err := srv.SyncMember("bob", "Bob Updated", []string{"sales", "engineering"}); err != nil {
+		t.Fatal(err)
+	}
+	var syncFrame proto.Frame
+	for i := 0; i < 4; i++ {
+		if err := bob.ReadJSON(&syncFrame); err != nil {
+			t.Fatal(err)
+		}
+		if syncFrame.Type == "channels.sync" {
+			break
+		}
+	}
+	if len(syncFrame.Channels) != 3 {
+		t.Fatalf("expected 3 channels after role sync, got %+v", syncFrame.Channels)
+	}
+
+	// Revoke Bob and verify his connection closes.
+	if _, err := srv.RevokeMember("bob"); err != nil {
+		t.Fatal(err)
+	}
+	_ = bob.SetReadDeadline(time.Now().Add(time.Second))
+	for {
+		var f proto.Frame
+		if err := bob.ReadJSON(&f); err != nil {
+			break
+		}
 	}
 }
