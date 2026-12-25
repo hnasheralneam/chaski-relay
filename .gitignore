@@ -1,5 +1,5 @@
 relay-data/
-chaski-relay
+/chaski-relay
 *.db
 *.db-wal
 *.db-shm
