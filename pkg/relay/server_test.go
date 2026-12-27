@@ -333,3 +333,48 @@ func TestRoleScopedChannelsVerifiedIdentityAttachmentsAndRevoke(t *testing.T) {
 		}
 	}
 }
+
+func TestSetServerNameAndChannelNormalization(t *testing.T) {
+	st, err := OpenStore(t.TempDir(), "Initial Team")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv := NewServer(st, "test", "secret", "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/ws"
+
+	code, err := st.CreateInvite(5, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, _ := connectPeer(t, wsURL, "Alice", code)
+	defer alice.Close()
+
+	// SetServerName broadcasts server.update to connected clients.
+	if err := srv.SetServerName("Renamed Team"); err != nil {
+		t.Fatal(err)
+	}
+	var upd proto.Frame
+	_ = alice.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := alice.ReadJSON(&upd); err != nil {
+		t.Fatal(err)
+	}
+	if upd.Type != "server.update" || upd.ServerName != "Renamed Team" {
+		t.Fatalf("expected server.update Renamed Team, got %+v", upd)
+	}
+
+	// Channel creation normalizes spaces and leading #, and rejects duplicates cleanly.
+	ch, err := st.CreateChannel(" #Product Updates ")
+	if err != nil {
+		t.Fatalf("create normalized channel: %v", err)
+	}
+	if ch.ID != "product-updates" || ch.Name != "product-updates" {
+		t.Fatalf("unexpected normalized channel: %+v", ch)
+	}
+	if _, err := st.CreateChannel("product-updates"); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected friendly duplicate error, got %v", err)
+	}
+}

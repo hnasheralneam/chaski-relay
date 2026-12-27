@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -49,6 +50,9 @@ type client struct {
 }
 
 func NewServer(st *Store, version, adminToken, publicURL string) *Server {
+	if adminToken != "" && st != nil {
+		st.SetAdminManaged(true)
+	}
 	return &Server{
 		store:      st,
 		version:    version,
@@ -166,10 +170,23 @@ func (s *Server) SyncMember(externalUser, displayName string, roles []string) er
 	}
 	s.mu.Unlock()
 	for _, c := range matched {
-		if chs, err := s.store.ListChannelsFor(s.memberOf(c).ID); err == nil {
+		m := s.memberOf(c)
+		m.Online = true
+		s.broadcastAll(proto.Frame{Type: "member.new", Member: &m})
+		if chs, err := s.store.ListChannelsFor(m.ID); err == nil {
 			s.sendTo(c, proto.Frame{Type: "channels.sync", Channels: chs})
 		}
 	}
+	return nil
+}
+
+// SetServerName updates the server's display name and notifies connected clients.
+func (s *Server) SetServerName(name string) error {
+	if err := s.store.SetServerName(name); err != nil {
+		return err
+	}
+	info := s.store.Info()
+	s.broadcastAll(proto.Frame{Type: "server.update", ServerName: info.Name})
 	return nil
 }
 
@@ -194,7 +211,13 @@ func (s *Server) RevokeMember(idOrExternal string) ([]string, error) {
 	s.mu.Unlock()
 	for _, c := range toClose {
 		s.sendTo(c, proto.Frame{Type: "error", Code: "revoked", ErrMessage: "membership revoked"})
-		_ = c.conn.Close()
+	}
+	if len(toClose) > 0 {
+		// Give writeLoop a brief window to flush the revoked error frame before tearing down the sockets.
+		time.Sleep(50 * time.Millisecond)
+		for _, c := range toClose {
+			_ = c.conn.Close()
+		}
 	}
 	for _, id := range ids {
 		s.broadcastAll(proto.Frame{Type: "member.removed", MemberID: id})
@@ -213,7 +236,14 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
 		DisplayName  string   `json:"display_name"`
 		Roles        []string `json:"roles"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.MaxUses < 0 || req.ExpiresHours < 0 {
+		writeErr(w, http.StatusBadRequest, "max_uses and expires_hours must be non-negative")
+		return
+	}
 	code, err := s.store.CreateInviteWithOpts(InviteOpts{
 		MaxUses:      req.MaxUses,
 		ExpiresIn:    time.Duration(req.ExpiresHours) * time.Hour,
@@ -250,6 +280,9 @@ func (s *Server) handleAdminSyncChannels(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if created == nil {
+		created = []proto.Channel{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "created": created})
 }
@@ -354,14 +387,27 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request) {
-	if s.sessionMember(r) == "" {
+	memberID := s.sessionMember(r)
+	if memberID == "" {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	att, data, err := s.store.GetAttachment(r.PathValue("id"))
+	att, uploaderID, channelID, data, err := s.store.GetAttachmentWithAccess(r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "attachment not found")
 		return
+	}
+	if channelID == "" {
+		if uploaderID != memberID {
+			writeErr(w, http.StatusForbidden, "attachment not accessible")
+			return
+		}
+	} else {
+		ok, _, _, err := s.store.CanAccessChannel(channelID, memberID)
+		if err != nil || !ok {
+			writeErr(w, http.StatusForbidden, "attachment not accessible")
+			return
+		}
 	}
 	writeAttachment(w, att, data)
 }
@@ -531,7 +577,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if created {
 		s.broadcastExcept(c, proto.Frame{Type: "member.new", Member: &member})
 	} else if !wasOnline {
-		s.broadcastExcept(c, proto.Frame{Type: "presence.update", MemberID: member.ID, Online: true})
+		online := true
+		s.broadcastExcept(c, proto.Frame{Type: "presence.update", MemberID: member.ID, Online: &online})
 	}
 
 	extend := func(string) error { return conn.SetReadDeadline(time.Now().Add(2 * wsPingInterval)) }
@@ -570,15 +617,21 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 			s.sendTo(c, proto.Frame{Type: "error", Code: "forbidden", ErrMessage: "cannot post to channel"})
 			return
 		}
+		atts, err := s.store.ValidateAndLinkAttachments(f.ChannelID, member.ID, f.Attachments)
+		if err != nil {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_attachment", ErrMessage: err.Error()})
+			return
+		}
+		hopCount := max(0, min(f.HopCount, proto.MaxHopCount))
 		msg, err := s.store.AppendMessage(proto.Message{
 			ChannelID:   f.ChannelID,
 			SenderID:    member.ID,
 			SenderName:  member.DisplayName,
 			SenderType:  senderType,
 			Body:        body,
-			Attachments: f.Attachments,
+			Attachments: atts,
 			ReplyTo:     f.ReplyTo,
-			HopCount:    max(0, f.HopCount),
+			HopCount:    hopCount,
 		})
 		if err != nil {
 			s.sendTo(c, proto.Frame{Type: "error", Code: "store_error", ErrMessage: err.Error()})
@@ -778,7 +831,8 @@ func (s *Server) removeClient(c *client) {
 	}
 	s.mu.Unlock()
 	if !stillOnline {
-		s.broadcastAll(proto.Frame{Type: "presence.update", MemberID: c.member.ID, Online: false})
+		online := false
+		s.broadcastAll(proto.Frame{Type: "presence.update", MemberID: c.member.ID, Online: &online})
 	}
 }
 
