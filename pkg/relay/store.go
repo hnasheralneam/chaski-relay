@@ -686,10 +686,7 @@ func (s *Store) SaveAttachment(uploaderID, name, contentType string, data []byte
 	if len(data) == 0 || len(data) > proto.MaxAttachmentBytes {
 		return proto.Attachment{}, fmt.Errorf("attachment must be 1..%d bytes", proto.MaxAttachmentBytes)
 	}
-	name = filepath.Base(strings.TrimSpace(name))
-	if name == "" || name == "." || name == "/" {
-		name = "file"
-	}
+	name = cleanAttachmentName(name)
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
@@ -705,6 +702,21 @@ func (s *Store) SaveAttachment(uploaderID, name, contentType string, data []byte
 		return proto.Attachment{}, err
 	}
 	return att, nil
+}
+
+// cleanAttachmentName keeps a name from becoming a path or a response header. The name is shown and sent back in
+// Content-Disposition, so control characters and path separators are removed.
+func cleanAttachmentName(raw string) string {
+	name := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	if name == "" || name == "." || name == ".." {
+		return "file"
+	}
+	return name
 }
 
 func (s *Store) GetAttachment(id string) (proto.Attachment, []byte, error) {

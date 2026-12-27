@@ -1,11 +1,12 @@
 package relay
 
 import (
+	"cmp"
 	"crypto/ed25519"
 	"crypto/subtle"
 	"encoding/json"
-	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"slices"
 	"strconv"
@@ -109,6 +110,13 @@ func (s *Server) sessionMember(r *http.Request) string {
 	return memberID
 }
 
+// memberOf returns a copy of the client's current identity. SyncMember changes it while frames are being handled.
+func (s *Server) memberOf(c *client) proto.Member {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return c.member
+}
+
 // CreateInvite creates an invite directly (useful when embedded in-process).
 func (s *Server) CreateInvite(opts InviteOpts) (code, inviteURI string, err error) {
 	code, err = s.store.CreateInviteWithOpts(opts)
@@ -158,7 +166,7 @@ func (s *Server) SyncMember(externalUser, displayName string, roles []string) er
 	}
 	s.mu.Unlock()
 	for _, c := range matched {
-		if chs, err := s.store.ListChannelsFor(c.member.ID); err == nil {
+		if chs, err := s.store.ListChannelsFor(s.memberOf(c).ID); err == nil {
 			s.sendTo(c, proto.Frame{Type: "channels.sync", Channels: chs})
 		}
 	}
@@ -355,8 +363,27 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusNotFound, "attachment not found")
 		return
 	}
-	w.Header().Set("Content-Type", att.ContentType)
-	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", att.Name))
+	writeAttachment(w, att, data)
+}
+
+// safeAttachmentTypes are the only content types served as themselves. A member can upload any bytes with any type;
+// an HTML or SVG file must never render as a document on the relay's origin.
+var safeAttachmentTypes = map[string]bool{
+	"image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true, "image/avif": true,
+}
+
+// writeAttachment serves an upload as a download. Raster images keep their type so clients can show them; everything
+// else is inert. The response never includes the uploader's Content-Disposition.
+func writeAttachment(w http.ResponseWriter, att proto.Attachment, data []byte) {
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(att.ContentType, ";")[0]))
+	if safeAttachmentTypes[ct] {
+		w.Header().Set("Content-Type", ct)
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": cleanAttachmentName(att.Name)})
+	w.Header().Set("Content-Disposition", cmp.Or(disposition, "attachment"))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=86400")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
@@ -522,6 +549,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFrame(c *client, f proto.Frame) {
+	member := s.memberOf(c)
 	switch f.Type {
 	case "message.send":
 		if !c.allowMessage() {
@@ -537,15 +565,15 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 		if senderType != "human" && senderType != "agent" {
 			senderType = "human"
 		}
-		ok, dmPair, roleScope, err := s.store.CanAccessChannel(f.ChannelID, c.member.ID)
+		ok, dmPair, roleScope, err := s.store.CanAccessChannel(f.ChannelID, member.ID)
 		if err != nil || !ok {
 			s.sendTo(c, proto.Frame{Type: "error", Code: "forbidden", ErrMessage: "cannot post to channel"})
 			return
 		}
 		msg, err := s.store.AppendMessage(proto.Message{
 			ChannelID:   f.ChannelID,
-			SenderID:    c.member.ID,
-			SenderName:  c.member.DisplayName,
+			SenderID:    member.ID,
+			SenderName:  member.DisplayName,
 			SenderType:  senderType,
 			Body:        body,
 			Attachments: f.Attachments,
@@ -564,7 +592,7 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 		}
 
 	case "typing":
-		ok, dmPair, roleScope, err := s.store.CanAccessChannel(f.ChannelID, c.member.ID)
+		ok, dmPair, roleScope, err := s.store.CanAccessChannel(f.ChannelID, member.ID)
 		if err != nil || !ok {
 			return
 		}
@@ -575,8 +603,8 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 		out := proto.Frame{
 			Type:       "typing",
 			ChannelID:  f.ChannelID,
-			MemberID:   c.member.ID,
-			SenderName: c.member.DisplayName,
+			MemberID:   member.ID,
+			SenderName: member.DisplayName,
 			SenderType: senderType,
 			Active:     f.Active,
 		}
@@ -587,11 +615,11 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 		}
 
 	case "channel.read":
-		ok, _, _, err := s.store.CanAccessChannel(f.ChannelID, c.member.ID)
+		ok, _, _, err := s.store.CanAccessChannel(f.ChannelID, member.ID)
 		if err != nil || !ok {
 			return
 		}
-		_ = s.store.MarkRead(c.member.ID, f.ChannelID, f.Seq)
+		_ = s.store.MarkRead(member.ID, f.ChannelID, f.Seq)
 
 	case "channel.create":
 		ch, err := s.store.CreateChannel(f.Name)
@@ -602,7 +630,7 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 		s.broadcastAll(proto.Frame{Type: "channel.new", Channel: &ch})
 
 	case "dm.open":
-		ch, created, err := s.store.OpenDM(c.member.ID, f.PeerID)
+		ch, created, err := s.store.OpenDM(member.ID, f.PeerID)
 		if err != nil {
 			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_dm", ErrMessage: err.Error()})
 			return
@@ -610,9 +638,9 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 		s.sendTo(c, proto.Frame{Type: "channel.new", Channel: &ch})
 		if created {
 			peerCh := ch
-			peerCh.PeerID = c.member.ID
-			peerCh.PeerName = c.member.DisplayName
-			peerCh.Name = c.member.DisplayName
+			peerCh.PeerID = member.ID
+			peerCh.PeerName = member.DisplayName
+			peerCh.Name = member.DisplayName
 			s.broadcastMembers([]string{f.PeerID}, proto.Frame{Type: "channel.new", Channel: &peerCh})
 		}
 	}
@@ -640,6 +668,13 @@ func (c *client) allowMessage() bool {
 func (s *Server) sendTo(c *client, f proto.Frame) {
 	data, err := json.Marshal(f)
 	if err != nil {
+		return
+	}
+	// A client removed concurrently has its send channel closed under the write lock. Holding a read lock while
+	// checking that the client is still present prevents sending on a closed channel.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.clients[c]; !ok {
 		return
 	}
 	select {

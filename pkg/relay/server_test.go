@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,6 +147,55 @@ func TestRelayHandshakeChatDMAndBackfill(t *testing.T) {
 	resp.Body.Close()
 	if len(out.Messages) != 1 || out.Messages[0].Body != "hello club" {
 		t.Fatalf("unexpected backfill messages: %+v", out.Messages)
+	}
+}
+
+func TestWriteAttachmentHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ct       string
+		wantType string
+	}{
+		{"html", "text/html", "application/octet-stream"},
+		{"svg", "image/svg+xml", "application/octet-stream"},
+		{"png", "image/png", "image/png"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			writeAttachment(w, proto.Attachment{Name: "x.html", ContentType: tc.ct}, []byte("<script>alert(1)</script>"))
+			if got := w.Header().Get("Content-Type"); got != tc.wantType {
+				t.Fatalf("Content-Type = %q, want %q", got, tc.wantType)
+			}
+			if got := w.Header().Get("Content-Disposition"); !strings.HasPrefix(got, "attachment") {
+				t.Fatalf("Content-Disposition = %q", got)
+			}
+			if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("X-Content-Type-Options = %q", got)
+			}
+		})
+	}
+}
+
+func TestSendToDoesNotRaceWithClientRemoval(t *testing.T) {
+	s := &Server{clients: map[*client]struct{}{}, tokens: map[string]string{}}
+	for range 50 {
+		c := &client{send: make(chan []byte, 1), member: proto.Member{ID: "member"}}
+		s.mu.Lock()
+		s.clients[c] = struct{}{}
+		s.mu.Unlock()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				s.sendTo(c, proto.Frame{Type: "typing", ChannelID: "general"})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			s.removeClient(c)
+		}()
+		wg.Wait()
 	}
 }
 
