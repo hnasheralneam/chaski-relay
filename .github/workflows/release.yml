@@ -27,6 +27,7 @@ jobs:
             GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=$GITHUB_REF_NAME" \
               -o "release/chaski-relay-$os-$arch" ./cmd/chaski-relay
           done
+          cp LICENSE release/
           cd release && sha256sum chaski-relay-* > SHA256SUMS
       - name: Publish
         env:

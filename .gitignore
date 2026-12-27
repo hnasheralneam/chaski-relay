@@ -3,3 +3,7 @@ relay-data/
 *.db
 *.db-wal
 *.db-shm
+
+# Python test caches
+__pycache__/
+.pytest_cache/

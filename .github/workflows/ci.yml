@@ -7,6 +7,35 @@ on:
     branches: ["main"]
 
 jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check Go formatting
+        run: |
+          unformatted="$(gofmt -l cmd pkg)"
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+      - name: Check Go modules are tidy
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+      - name: Install actionlint
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+      - name: Lint workflows
+        run: |
+          "$(go env GOPATH)/bin/actionlint" .github/workflows/*.yml
+      - name: Check shell syntax
+        run: sh -n install.sh
+      - name: Check release assets match install.sh
+        run: python3 scripts/check-release.py
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -17,3 +46,4 @@ jobs:
       - run: go test -race -v ./...
       - run: CGO_ENABLED=0 go build ./cmd/chaski-relay
       - run: sh -n install.sh
+      - run: docker build -t chaski-relay:ci .
