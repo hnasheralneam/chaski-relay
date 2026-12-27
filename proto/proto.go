@@ -13,6 +13,7 @@ const (
 	MaxNameRunes       = 64
 	MaxAttachmentBytes = 10 << 20 // 10 MiB
 	MaxAttachmentsMsg  = 8
+	MaxHopCount        = 16
 )
 
 // PeerID derives a stable 16-char URL-safe identifier from an Ed25519 public key.
@@ -63,7 +64,7 @@ type Frame struct {
 	PeerID      string       `json:"peer_id,omitempty"`
 	Seq         int64        `json:"seq,omitempty"`
 	Active      bool         `json:"active,omitempty"`
-	Online      bool         `json:"online,omitempty"`
+	Online      *bool        `json:"online,omitempty"`
 	Message     *Message     `json:"message,omitempty"`
 	Channel     *Channel     `json:"channel,omitempty"`
 	Member      *Member      `json:"member,omitempty"`

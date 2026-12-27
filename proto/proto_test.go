@@ -29,6 +29,7 @@ var frameTypes = []string{
 	proto.FrameDMOpen,
 	proto.FrameMemberNew,
 	proto.FrameMemberRemoved,
+	proto.FrameServerUpdate,
 	proto.FrameError,
 }
 
@@ -41,6 +42,7 @@ var errorCodes = []string{
 	proto.CodeUnauthorized,
 	proto.CodeRateLimited,
 	proto.CodeBadBody,
+	proto.CodeBadAttachment,
 	proto.CodeForbidden,
 	proto.CodeStoreError,
 	proto.CodeBadChannel,
@@ -103,20 +105,31 @@ func TestFrameFixturesRoundTrip(t *testing.T) {
 	}
 }
 
-func TestFalseBooleansAreOmitted(t *testing.T) {
-	for _, name := range []string{
-		"testdata/frames/presence_update_offline.json",
-		"testdata/frames/typing_server.json",
-	} {
-		data := readFixture(t, name)
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal(data, &raw); err != nil {
-			t.Fatal(err)
-		}
-		for _, field := range []string{"online", "active", "verified"} {
-			if _, ok := raw[field]; ok {
-				t.Errorf("%s has omitted-false field %q in its fixture", name, field)
-			}
+func TestPresenceSendsExplicitFalse(t *testing.T) {
+	data := readFixture(t, "testdata/frames/presence_update_offline.json")
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	online, ok := raw["online"]
+	if !ok || string(online) != "false" {
+		t.Fatalf("presence offline must carry explicit false, got %s", data)
+	}
+}
+
+func TestOmittedOptionalBooleans(t *testing.T) {
+	data := readFixture(t, "testdata/frames/typing_server.json")
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw["active"]; ok {
+		t.Error("typing fixture has omitted-false field active")
+	}
+	ready := readFixture(t, "testdata/frames/ready.json")
+	for _, field := range []string{`"online":false`, `"verified":false`} {
+		if bytes.Contains(ready, []byte(field)) {
+			t.Errorf("ready fixture contains omitted-false field %s", field)
 		}
 	}
 }
@@ -127,7 +140,7 @@ func TestUnknownFieldsAreIgnored(t *testing.T) {
 	if err := json.Unmarshal(want, &frame); err != nil {
 		t.Fatalf("decode frame with unknown field: %v", err)
 	}
-	if frame.Type != proto.FramePresenceUpdate || frame.MemberID != "bob" || !frame.Online {
+	if frame.Type != proto.FramePresenceUpdate || frame.MemberID != "bob" || frame.Online == nil || !*frame.Online {
 		t.Fatalf("unexpected decoded frame: %+v", frame)
 	}
 	got, err := json.Marshal(frame)

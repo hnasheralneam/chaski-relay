@@ -37,10 +37,11 @@ type InviteOpts struct {
 }
 
 type Store struct {
-	db      *sql.DB
-	dataDir string
-	mu      sync.RWMutex
-	info    ServerInfo
+	db           *sql.DB
+	dataDir      string
+	mu           sync.RWMutex
+	info         ServerInfo
+	adminManaged bool
 }
 
 func OpenStore(dataDir, defaultName string) (*Store, error) {
@@ -72,6 +73,19 @@ func (s *Store) Info() ServerInfo {
 	return s.info
 }
 func (s *Store) DataDir() string { return s.dataDir }
+
+// SetAdminManaged disables automatic admin promotion for the first unverified joiner.
+func (s *Store) SetAdminManaged(managed bool) {
+	s.mu.Lock()
+	s.adminManaged = managed
+	s.mu.Unlock()
+}
+
+func (s *Store) isAdminManaged() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.adminManaged
+}
 
 // SetServerName updates the server display name in memory and SQLite.
 func (s *Store) SetServerName(name string) error {
@@ -146,6 +160,7 @@ CREATE TABLE IF NOT EXISTS channel_reads (
 CREATE TABLE IF NOT EXISTS attachments (
 	id TEXT PRIMARY KEY,
 	uploader_id TEXT NOT NULL,
+	channel_id TEXT NOT NULL DEFAULT '',
 	name TEXT NOT NULL,
 	content_type TEXT NOT NULL,
 	size INTEGER NOT NULL,
@@ -165,6 +180,7 @@ CREATE TABLE IF NOT EXISTS attachments (
 		`ALTER TABLE members ADD COLUMN verified INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE channels ADD COLUMN role_scope TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE attachments ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alters {
 		_, _ = db.Exec(stmt)
@@ -372,7 +388,7 @@ func (s *Store) UpsertMember(pub ed25519.PublicKey, displayName, inviteCode stri
 	var memberCount int
 	_ = tx.QueryRow(`SELECT COUNT(*) FROM members`).Scan(&memberCount)
 	role := "member"
-	if memberCount == 0 && extUser == "" {
+	if memberCount == 0 && extUser == "" && !s.isAdminManaged() {
 		role = "admin"
 	}
 	verified = 0
@@ -566,16 +582,32 @@ func (s *Store) CreateChannel(name string) (proto.Channel, error) {
 }
 
 func (s *Store) CreateScopedChannel(name, roleScope string) (proto.Channel, error) {
-	slug := strings.ToLower(strings.TrimSpace(name))
-	slug = strings.TrimPrefix(slug, "#")
-	if slug == "" || len(slug) > 48 || strings.ContainsAny(slug, " /\\:") {
-		return proto.Channel{}, errors.New("channel name must be 1-48 chars with no spaces or slashes")
+	raw := strings.ToLower(strings.TrimSpace(name))
+	raw = strings.TrimPrefix(raw, "#")
+	slug := strings.Map(func(c rune) rune {
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			return c
+		}
+		if c == ' ' {
+			return '-'
+		}
+		return -1
+	}, raw)
+	for strings.Contains(slug, "--") {
+		slug = strings.ReplaceAll(slug, "--", "-")
+	}
+	slug = strings.Trim(slug, "-_")
+	if slug == "" || len(slug) > 48 {
+		return proto.Channel{}, errors.New("channel name must be 1-48 letters, numbers, dashes, or underscores")
 	}
 	roleScope = strings.ToLower(strings.TrimSpace(roleScope))
 	id := slug
 	_, err := s.db.Exec(`INSERT INTO channels(id, kind, name, role_scope, created_at) VALUES(?, 'channel', ?, ?, ?)`,
 		id, slug, roleScope, time.Now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return proto.Channel{}, fmt.Errorf("channel #%s already exists", slug)
+		}
 		return proto.Channel{}, fmt.Errorf("create channel %q: %w", slug, err)
 	}
 	return proto.Channel{ID: id, Kind: "channel", Name: slug, RoleScope: roleScope}, nil
@@ -705,7 +737,7 @@ func (s *Store) SaveAttachment(uploaderID, name, contentType string, data []byte
 }
 
 // cleanAttachmentName keeps a name from becoming a path or a response header. The name is shown and sent back in
-// Content-Disposition, so control characters and path separators are removed.
+// Content-Disposition, so control characters, path separators, and leading dots are removed.
 func cleanAttachmentName(raw string) string {
 	name := strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
@@ -713,24 +745,78 @@ func cleanAttachmentName(raw string) string {
 		}
 		return r
 	}, strings.TrimSpace(raw))
-	if name == "" || name == "." || name == ".." {
+	name = strings.TrimLeft(name, ".")
+	if name == "" {
 		return "file"
 	}
 	return name
 }
 
 func (s *Store) GetAttachment(id string) (proto.Attachment, []byte, error) {
+	att, _, _, data, err := s.GetAttachmentWithAccess(id)
+	return att, data, err
+}
+
+func (s *Store) GetAttachmentWithAccess(id string) (proto.Attachment, string, string, []byte, error) {
 	if id == "" || strings.ContainsAny(id, "/\\.") {
-		return proto.Attachment{}, nil, sql.ErrNoRows
+		return proto.Attachment{}, "", "", nil, sql.ErrNoRows
 	}
 	var att proto.Attachment
-	err := s.db.QueryRow(`SELECT id, name, content_type, size FROM attachments WHERE id = ?`, id).
-		Scan(&att.ID, &att.Name, &att.ContentType, &att.Size)
+	var uploaderID, channelID string
+	err := s.db.QueryRow(`SELECT id, uploader_id, channel_id, name, content_type, size FROM attachments WHERE id = ?`, id).
+		Scan(&att.ID, &uploaderID, &channelID, &att.Name, &att.ContentType, &att.Size)
 	if err != nil {
-		return proto.Attachment{}, nil, err
+		return proto.Attachment{}, "", "", nil, err
 	}
 	data, err := os.ReadFile(filepath.Join(s.dataDir, "blobs", id))
-	return att, data, err
+	return att, uploaderID, channelID, data, err
+}
+
+// ValidateAndLinkAttachments verifies that every referenced attachment exists, belongs to senderID (or is already
+// attached to channelID), and binds unlinked attachments to channelID so downloads follow channel access control.
+func (s *Store) ValidateAndLinkAttachments(channelID, senderID string, atts []proto.Attachment) ([]proto.Attachment, error) {
+	if len(atts) == 0 {
+		return nil, nil
+	}
+	if len(atts) > proto.MaxAttachmentsMsg {
+		atts = atts[:proto.MaxAttachmentsMsg]
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	out := make([]proto.Attachment, 0, len(atts))
+	for _, ref := range atts {
+		if ref.ID == "" || strings.ContainsAny(ref.ID, "/\\.") {
+			return nil, errors.New("invalid attachment id")
+		}
+		var att proto.Attachment
+		var uploaderID, linkedCh string
+		err := tx.QueryRow(`SELECT id, uploader_id, channel_id, name, content_type, size FROM attachments WHERE id = ?`, ref.ID).
+			Scan(&att.ID, &uploaderID, &linkedCh, &att.Name, &att.ContentType, &att.Size)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errors.New("attachment not found")
+		}
+		if err != nil {
+			return nil, err
+		}
+		if linkedCh == "" {
+			if uploaderID != senderID {
+				return nil, errors.New("attachment does not belong to sender")
+			}
+			if _, err := tx.Exec(`UPDATE attachments SET channel_id = ? WHERE id = ?`, channelID, att.ID); err != nil {
+				return nil, err
+			}
+		} else if linkedCh != channelID {
+			return nil, errors.New("attachment belongs to another channel")
+		}
+		out = append(out, att)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Store) AppendMessage(m proto.Message) (proto.Message, error) {

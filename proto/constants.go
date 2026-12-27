@@ -17,6 +17,7 @@ const (
 	FrameDMOpen         = "dm.open"
 	FrameMemberNew      = "member.new"
 	FrameMemberRemoved  = "member.removed"
+	FrameServerUpdate   = "server.update"
 	FrameError          = "error"
 )
 
@@ -31,6 +32,7 @@ const (
 	CodeUnauthorized     = "unauthorized"
 	CodeRateLimited      = "rate_limited"
 	CodeBadBody          = "bad_body"
+	CodeBadAttachment    = "bad_attachment"
 	CodeForbidden        = "forbidden"
 	CodeStoreError       = "store_error"
 	CodeBadChannel       = "bad_channel"

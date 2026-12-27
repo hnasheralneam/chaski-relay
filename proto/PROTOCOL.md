@@ -19,11 +19,16 @@ Those belong to a separate chat-adapter contract, not to this protocol.
 - Within v1, additive optional fields are safe. Receivers ignore unknown JSON
   fields and unknown frame type values. A sender must not rename, remove, or
   change the meaning of an existing field without a new protocol version.
-- Most optional fields use `omitempty`. An absent `online`, `active`, `verified`,
-  `hop_count`, `reply_to`, `last_seq`, `last_read_seq`, or `unread_count` means
-  zero or false. It does not mean "unknown". The required fields are the ones
-  without `omitempty` in the Go types (for example `type`, IDs, names, message
-  text, `seq`, `created_at`, and `hop_count` on a `Message`).
+- Most optional fields use `omitempty`. An absent `active`, `verified`, `online`
+  in a member record, `hop_count`, `reply_to`, `last_seq`, `last_read_seq`, or
+  `unread_count` means zero or false. It does not mean "unknown". The required
+  fields are the ones without `omitempty` in the Go types (for example `type`,
+  IDs, names, message text, `seq`, `created_at`, and `hop_count` on a
+  `Message`).
+- `presence.update.online` is an explicit true or false on every presence
+  event. A receiver must still accept an absent `online` as false so that older
+  senders remain compatible. `member.online` remains optional and is omitted
+  when false.
 - A feature that changes behavior must not be inferred from the mere presence
   of an unknown field. v1 has no capability handshake. New behavior needs a
   separately designed compatibility path.
@@ -40,6 +45,7 @@ endpoints are described below.
 | Display name | `64` Unicode code points | `hello.display_name`, after trimming |
 | Attachment upload | `1` to `10485760` bytes | `POST /v1/attachments` and stored attachment data |
 | Attachments per message | `8` | Stored files; see the truncation rule below |
+| Hop count | `0` to `16` | `message.send.hop_count`, clamped by the server |
 | WebSocket frame read limit | `32768` bytes | Every frame the server reads |
 | Message rate | `30` attempts per rolling minute | `message.send` per WebSocket connection |
 | History page | `100` by default, at most `200` | `GET /v1/channels/{id}/messages` |
@@ -63,9 +69,12 @@ missed deadline close the connection rather than producing an error frame.
 - An invite can have a maximum use count, an expiry, an optional
   `external_user`, an optional display name, and roles. Roles are trimmed,
   lowercased, deduplicated, and sorted.
-- The first member admitted by an invite without an `external_user`, when no
-  members exist, receives the base role `admin`. The base role is otherwise
-  `member`. An invite is not a way to set the base role.
+- When no admin token is configured and no members exist, the first member
+  admitted by an invite without an `external_user` receives the base role
+  `admin`. The base role is otherwise `member`. A configured admin token makes
+  the server admin-managed: no member is auto-promoted, so invitation and
+  administrator synchronization are the only sources of roles. An invite is not
+  a way to set the base role.
 - A member with an `external_user` is verified. An administrator may set the
   verified display name and roles. An unverified member may change their own
   display name by reconnecting with a different `hello.display_name`.
@@ -125,7 +134,7 @@ The normal exchange is:
    Otherwise it sends `ready` with the session token, all channels visible to
    the member, and the member directory with current online flags.
    `ready` also repeats `server_id`, `server_name`, and `server_fingerprint`.
-5. Other connected clients receive `member.new` for a new member, or
+5. Other connected clients receive `member.new` for a new or updated member, or
    `presence.update` with `online: true` when an existing member comes online.
    A reconnect already online does not emit that presence frame.
 
@@ -152,8 +161,9 @@ directions with different fields.
 | `channel.new` | server to client | A channel is visible to this receiver |
 | `channels.sync` | server to client | Replace the receiver's visible channel list |
 | `dm.open` | client to server | Open or find the DM with a member |
-| `member.new` | server to client | A member joined |
+| `member.new` | server to client | A member joined or their record changed |
 | `member.removed` | server to client | A member was revoked |
+| `server.update` | server to client | The server changed its display name |
 | `error` | server to client | A protocol or admission error |
 
 ### Messages
@@ -166,14 +176,16 @@ directions with different fields.
 2. Trims surrounding whitespace from the body. An empty body is accepted only
    when attachments are present. A body over 16 KiB returns `bad_body`.
 3. Treats a `sender_type` other than `human` or `agent` as `human`.
-4. Clamps a negative `hop_count` to zero. It does not cap a large hop count.
-   Loop prevention is client policy; Chaski itself uses a local hop limit.
+4. Clamps `hop_count` into the range 0 to 16. This is a sanity bound, not a
+   routing-loop proof; clients still enforce their own policy, and Chaski uses
+   a smaller local limit.
 5. Checks that the sender can access the channel. Failure returns `forbidden`.
    A DM is accessible only to its two members.
-6. Stores the message, assigns a new global `seq`, and stores at most the first
-   eight attachment records. Extra attachment records are silently truncated.
-   The server does not verify that attachment IDs exist, belong to the sender,
-   or are otherwise valid.
+6. Truncates attachment references to the first eight entries and validates
+   them. Every referenced ID must exist. An unlinked attachment can only be
+   referenced by its uploader and is linked to this channel on first use; an
+   attachment already linked to another channel is rejected. A bad reference
+   returns `bad_attachment`. Stores the message and assigns a new global `seq`.
 7. Broadcasts `message.new` to the appropriate receivers, including the sender,
    and advances the sender's read cursor to the new `seq`.
 
@@ -194,9 +206,10 @@ deduplicated send.
   sequenced, or sent back as an acknowledgement. Typing for an inaccessible
   channel is silently ignored. `active: false` is represented by omitting
   `active`.
-- `presence.update` carries `member_id` and `online`. It is emitted when an
-  existing member's first connection appears or their last connection closes.
-  Absent `online` means false. Presence is not sequenced.
+- `presence.update` carries `member_id` and an explicit `online` true or false.
+  It is emitted when an existing member's first connection appears or their
+  last connection closes. A receiver must accept an absent `online` as false
+  for older senders. Presence is not sequenced.
 - `channel.read` carries `channel_id` and `seq`. An accessible, valid cursor
   advances the member's stored cursor with a maximum operation; the server
   does not clamp the requested sequence to the latest message and sends no
@@ -210,11 +223,13 @@ deduplicated send.
 ### Channels, DMs, and members
 
 - Any authenticated member may send `channel.create` with a `name`. The server
-  trims and lowercases it, removes a leading `#`, and requires 1 to 48
-  bytes with no spaces, slashes, `#`, or colons. The channel ID is the
-  normalized name. The resulting channel has an empty role scope and is visible
-  to every member. A duplicate or invalid name returns `bad_channel`. The
-  server broadcasts `channel.new` to all connected members.
+  trims and lowercases it, removes a leading `#`, converts spaces to hyphens,
+  keeps ASCII letters, digits, hyphens, and underscores, drops other
+  characters, collapses repeated hyphens, and trims leading or trailing
+  hyphens and underscores. The result must be 1 to 48 bytes. The channel ID is
+  the normalized name. The resulting channel has an empty role scope and is
+  visible to every member. A duplicate or invalid name returns `bad_channel`.
+  The server broadcasts `channel.new` to all connected members.
 - `dm.open` with `peer_id` finds or creates a DM with an existing, non-banned
   member. It rejects the sender's own ID and unknown peers with `bad_dm`. The
   caller always receives `channel.new`; if the DM was created, the peer also
@@ -229,10 +244,14 @@ deduplicated send.
   syncing role channels emits it only to members eligible for that scope.
   `channels.sync` is sent to a member after their roles change and contains the
   complete current accessible channel list; the receiver replaces its list.
-- `member.new` carries the full member record. `member.removed` carries only
-  `member_id` and is broadcast when an administrator revokes membership. There
-  is no client-initiated leave frame. Revocation also sends `revoked` to each
-  active connection and then closes it.
+- `member.new` carries the full member record for a new member or an
+  administrator's update to an existing member's display name or roles.
+  `member.removed` carries only `member_id` and is broadcast when an
+  administrator revokes membership. There is no client-initiated leave frame.
+  Revocation also sends `revoked` to each active connection and then closes it.
+- `server.update` carries a changed `server_name`. It is sent when an embedded
+  server changes its display name through its server API; it is not sequenced
+  or retained for a later reconnect.
 
 ## Errors
 
@@ -251,6 +270,7 @@ specific frame.
 | `unauthorized` | Invite/admission failure, or an HTTP session-token failure |
 | `rate_limited` | A connection exceeded the `message.send` rate |
 | `bad_body` | Empty body without attachments, or body over 16 KiB |
+| `bad_attachment` | An attachment is missing, belongs to another sender before linking, or is linked to another channel |
 | `forbidden` | The member cannot post to the channel |
 | `store_error` | The server failed to store a message |
 | `bad_channel` | `channel.create` supplied an invalid or duplicate name |
@@ -287,8 +307,8 @@ an acknowledgement from those frames.
   Writing a read cursor does not retrieve messages.
 - `ready` snapshots the channel and member lists at handshake time. Later
   changes arrive as `channel.new`, `channels.sync`, `member.new`,
-  `member.removed`, and presence frames. Typing and presence are deliberately
-  non-durable and can be missed across disconnects.
+  `member.removed`, `server.update`, and presence frames. Typing and presence
+  are deliberately non-durable and can be missed across disconnects.
 - The server acknowledges a stored message by echoing it as `message.new` and
   advancing the sender's cursor. If the connection is lost before that frame,
   the client can recover the stored message from history, but cannot know
@@ -303,16 +323,19 @@ an acknowledgement from those frames.
   may detect a content type from the bytes. Uploading does not attach the file
   to a message until a `message.send` references its ID.
 - A message stores attachment metadata, not bytes. The server currently does
-  not check that a referenced ID exists, was uploaded by the same member, or
-  belongs to the channel. It stores what the sender sent, truncated to eight
-  entries. Clients must treat attachment metadata as untrusted input and should
-  not rely on the server for attachment ownership.
-- `GET /v1/attachments/{id}` requires any valid session token; it does not
-  check channel membership. Raster image types (PNG, JPEG, GIF, WebP, AVIF)
-  are served with their image type. Everything else is served as
-  `application/octet-stream` with an attachment disposition and
-  `X-Content-Type-Options: nosniff`. The response never includes the
-  uploader's original content disposition.
+  not trust the sender's metadata. On `message.send`, references beyond the
+  first eight are dropped, and every remaining ID must exist. An unlinked
+  attachment may only be referenced by its uploader and becomes linked to the
+  channel on first use; an attachment already linked to another channel is
+  rejected with `bad_attachment`. The server stores the metadata it read from
+  the attachment table, not the metadata supplied in the frame.
+- `GET /v1/attachments/{id}` requires a valid session token. An attachment
+  linked to a channel is available only to members who can access that
+  channel; an unlinked attachment is available only to its uploader. Raster
+  image types (PNG, JPEG, GIF, WebP, AVIF) are served with their image type.
+  Everything else is served as `application/octet-stream` with an attachment
+  disposition and `X-Content-Type-Options: nosniff`. The response never
+  includes the uploader's original content disposition.
 
 ## HTTP endpoints
 
@@ -331,7 +354,8 @@ configured, the admin API returns 403. A wrong or missing admin token returns
 - `POST /v1/admin/invites`: body
   `{"max_uses":10,"expires_hours":168,"external_user":"...","display_name":"...","roles":["..."]}`.
   Response: `{"code":"...","invite_uri":"chaski://..."}`. When no public URL is
-  configured the server derives one from the request host.
+  configured the server derives one from the request host. Negative `max_uses`
+  or `expires_hours` values are rejected; zero means no limit or no expiry.
 - `POST /v1/admin/sync-channels`: body `{"roles":["engineering","sales"]}`.
   Response: `{"ok":true,"created":[Channel,...]}`. New role-scoped channels
   are pushed to eligible online members.
@@ -348,13 +372,11 @@ configured, the admin API returns 403. A wrong or missing admin token returns
 These are current behaviors, recorded so that consumers do not mistake them
 for stronger guarantees:
 
-- No server-side attachment ownership or existence check on message
-  references, and no channel check on downloads.
 - No idempotent message send and no client-supplied message ID.
 - Live message delivery is best-effort and can be reordered; history is the
   recovery path. There is no automatic replay marker.
-- The server enforces no maximum `hop_count` and does not prevent routing
-  loops; clients must enforce their own policy.
+- The hop-count cap is only a sanity bound; the server does not prove that
+  message routes are loop-free. Clients still enforce their own policy.
 - No capability negotiation, no server signature over the challenge nonce, and
   no session-token expiry or device binding beyond server-side revocation.
 - No message edit, delete, reaction, thread, or other interactive chat feature.

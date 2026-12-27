@@ -1,1 +1,1 @@
-{"type":"presence.update","member_id":"bob"}
+{"type":"presence.update","member_id":"bob","online":false}
