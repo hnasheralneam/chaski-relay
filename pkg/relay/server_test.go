@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"chaski-relay/pkg/proto"
+	"github.com/hnasheralneam/chaski-relay/pkg/proto"
 
 	"github.com/gorilla/websocket"
 )

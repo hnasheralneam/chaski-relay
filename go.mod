@@ -1,4 +1,4 @@
-module chaski-relay
+module github.com/hnasheralneam/chaski-relay
 
 go 1.24
 
