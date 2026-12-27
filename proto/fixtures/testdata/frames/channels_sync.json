@@ -1,0 +1,1 @@
+{"type":"channels.sync","channels":[{"id":"general","kind":"channel","name":"general"},{"id":"dm_abc123","kind":"dm","name":"Bob","peer_id":"bob","peer_name":"Bob"}]}

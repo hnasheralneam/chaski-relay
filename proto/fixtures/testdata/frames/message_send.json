@@ -1,0 +1,1 @@
+{"type":"message.send","channel_id":"general","sender_type":"human","body":"Hello club","attachments":[{"id":"att_1","name":"map.png","content_type":"image/png","size":1234}],"reply_to":7,"hop_count":1}

@@ -14,6 +14,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Test the protocol module
+        run: cd proto && go test -race -v ./...
+      - name: Use the checked-out protocol module for relay tests
+        run: go mod edit -replace github.com/hnasheralneam/chaski-relay/proto=./proto
       - run: go test -race -v ./...
       - run: CGO_ENABLED=0 go build ./cmd/chaski-relay
       - run: sh -n install.sh

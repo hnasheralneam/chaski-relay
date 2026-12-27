@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hnasheralneam/chaski-relay/pkg/proto"
+	"github.com/hnasheralneam/chaski-relay/proto"
 
 	"github.com/gorilla/websocket"
 )
@@ -93,7 +93,7 @@ func (s *Server) checkAdmin(w http.ResponseWriter, r *http.Request) bool {
 	}
 	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if subtle.ConstantTimeCompare([]byte(got), []byte(s.adminToken)) != 1 {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		writeErr(w, http.StatusUnauthorized, proto.CodeUnauthorized)
 		return false
 	}
 	return true
@@ -137,7 +137,7 @@ func (s *Server) SyncRoleChannels(roles []string) ([]proto.Channel, error) {
 	}
 	for _, ch := range created {
 		chCopy := ch
-		s.broadcastScoped(chCopy.RoleScope, proto.Frame{Type: "channel.new", Channel: &chCopy})
+		s.broadcastScoped(chCopy.RoleScope, proto.Frame{Type: proto.FrameChannelNew, Channel: &chCopy})
 	}
 	return created, nil
 }
@@ -167,7 +167,7 @@ func (s *Server) SyncMember(externalUser, displayName string, roles []string) er
 	s.mu.Unlock()
 	for _, c := range matched {
 		if chs, err := s.store.ListChannelsFor(s.memberOf(c).ID); err == nil {
-			s.sendTo(c, proto.Frame{Type: "channels.sync", Channels: chs})
+			s.sendTo(c, proto.Frame{Type: proto.FrameChannelsSync, Channels: chs})
 		}
 	}
 	return nil
@@ -193,11 +193,11 @@ func (s *Server) RevokeMember(idOrExternal string) ([]string, error) {
 	}
 	s.mu.Unlock()
 	for _, c := range toClose {
-		s.sendTo(c, proto.Frame{Type: "error", Code: "revoked", ErrMessage: "membership revoked"})
+		s.sendTo(c, proto.Frame{Type: proto.FrameError, Code: proto.CodeRevoked, ErrMessage: "membership revoked"})
 		_ = c.conn.Close()
 	}
 	for _, id := range ids {
-		s.broadcastAll(proto.Frame{Type: "member.removed", MemberID: id})
+		s.broadcastAll(proto.Frame{Type: proto.FrameMemberRemoved, MemberID: id})
 	}
 	return ids, nil
 }
@@ -304,7 +304,7 @@ func (s *Server) handleAdminRevokeMember(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
 	memberID := s.sessionMember(r)
 	if memberID == "" {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		writeErr(w, http.StatusUnauthorized, proto.CodeUnauthorized)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, proto.MaxAttachmentBytes+64*1024)
@@ -355,7 +355,7 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request) {
 	if s.sessionMember(r) == "" {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		writeErr(w, http.StatusUnauthorized, proto.CodeUnauthorized)
 		return
 	}
 	att, data, err := s.store.GetAttachment(r.PathValue("id"))
@@ -392,7 +392,7 @@ func writeAttachment(w http.ResponseWriter, att proto.Attachment, data []byte) {
 func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	memberID := s.sessionMember(r)
 	if memberID == "" {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		writeErr(w, http.StatusUnauthorized, proto.CodeUnauthorized)
 		return
 	}
 	channelID := r.PathValue("id")
@@ -438,26 +438,26 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 
 	var hello proto.Frame
-	if err := conn.ReadJSON(&hello); err != nil || hello.Type != "hello" || hello.Protocol != proto.ProtocolVersion {
-		_ = conn.WriteJSON(proto.Frame{Type: "error", Code: "bad_hello", ErrMessage: "expected v1 hello frame"})
+	if err := conn.ReadJSON(&hello); err != nil || hello.Type != proto.FrameHello || hello.Protocol != proto.ProtocolVersion {
+		_ = conn.WriteJSON(proto.Frame{Type: proto.FrameError, Code: proto.CodeBadHello, ErrMessage: "expected v1 hello frame"})
 		return
 	}
 	pubBytes, err := proto.DecodeKey(hello.PubKey)
 	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
-		_ = conn.WriteJSON(proto.Frame{Type: "error", Code: "bad_key", ErrMessage: "invalid ed25519 public key"})
+		_ = conn.WriteJSON(proto.Frame{Type: proto.FrameError, Code: proto.CodeBadKey, ErrMessage: "invalid ed25519 public key"})
 		return
 	}
 	pub := ed25519.PublicKey(pubBytes)
 	displayName, err := proto.ValidateDisplayName(hello.DisplayName)
 	if err != nil {
-		_ = conn.WriteJSON(proto.Frame{Type: "error", Code: "bad_name", ErrMessage: err.Error()})
+		_ = conn.WriteJSON(proto.Frame{Type: proto.FrameError, Code: proto.CodeBadName, ErrMessage: err.Error()})
 		return
 	}
 
 	nonce := randomToken(24)
 	info := s.store.Info()
 	if err := conn.WriteJSON(proto.Frame{
-		Type:              "challenge",
+		Type:              proto.FrameChallenge,
 		Nonce:             nonce,
 		ServerID:          info.ID,
 		ServerName:        info.Name,
@@ -467,19 +467,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var auth proto.Frame
-	if err := conn.ReadJSON(&auth); err != nil || auth.Type != "auth" {
-		_ = conn.WriteJSON(proto.Frame{Type: "error", Code: "bad_auth", ErrMessage: "expected auth frame"})
+	if err := conn.ReadJSON(&auth); err != nil || auth.Type != proto.FrameAuth {
+		_ = conn.WriteJSON(proto.Frame{Type: proto.FrameError, Code: proto.CodeBadAuth, ErrMessage: "expected auth frame"})
 		return
 	}
 	sig, err := proto.DecodeKey(auth.Signature)
 	if err != nil || !ed25519.Verify(pub, proto.ChallengePayload(nonce, info.Fingerprint), sig) {
-		_ = conn.WriteJSON(proto.Frame{Type: "error", Code: "invalid_signature", ErrMessage: "signature verification failed"})
+		_ = conn.WriteJSON(proto.Frame{Type: proto.FrameError, Code: proto.CodeInvalidSignature, ErrMessage: "signature verification failed"})
 		return
 	}
 
 	member, created, err := s.store.UpsertMember(pub, displayName, hello.InviteCode)
 	if err != nil {
-		_ = conn.WriteJSON(proto.Frame{Type: "error", Code: "unauthorized", ErrMessage: err.Error()})
+		_ = conn.WriteJSON(proto.Frame{Type: proto.FrameError, Code: proto.CodeUnauthorized, ErrMessage: err.Error()})
 		return
 	}
 
@@ -519,7 +519,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	go c.writeLoop()
 
 	s.sendTo(c, proto.Frame{
-		Type:              "ready",
+		Type:              proto.FrameReady,
 		MemberID:          member.ID,
 		SessionToken:      tok,
 		ServerID:          info.ID,
@@ -529,9 +529,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		Members:           members,
 	})
 	if created {
-		s.broadcastExcept(c, proto.Frame{Type: "member.new", Member: &member})
+		s.broadcastExcept(c, proto.Frame{Type: proto.FrameMemberNew, Member: &member})
 	} else if !wasOnline {
-		s.broadcastExcept(c, proto.Frame{Type: "presence.update", MemberID: member.ID, Online: true})
+		s.broadcastExcept(c, proto.Frame{Type: proto.FramePresenceUpdate, MemberID: member.ID, Online: true})
 	}
 
 	extend := func(string) error { return conn.SetReadDeadline(time.Now().Add(2 * wsPingInterval)) }
@@ -551,14 +551,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleFrame(c *client, f proto.Frame) {
 	member := s.memberOf(c)
 	switch f.Type {
-	case "message.send":
+	case proto.FrameMessageSend:
 		if !c.allowMessage() {
-			s.sendTo(c, proto.Frame{Type: "error", Code: "rate_limited", ErrMessage: "slow down"})
+			s.sendTo(c, proto.Frame{Type: proto.FrameError, Code: proto.CodeRateLimited, ErrMessage: "slow down"})
 			return
 		}
-		body := strings.TrimSpace(f.Body)
-		if (body == "" && len(f.Attachments) == 0) || len(body) > proto.MaxBodyBytes {
-			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_body", ErrMessage: "message body must be 1..16384 bytes (or include attachments)"})
+		body, err := proto.ValidateMessageBody(f.Body, len(f.Attachments))
+		if err != nil {
+			s.sendTo(c, proto.Frame{Type: proto.FrameError, Code: proto.CodeBadBody, ErrMessage: err.Error()})
 			return
 		}
 		senderType := f.SenderType
@@ -567,7 +567,7 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 		}
 		ok, dmPair, roleScope, err := s.store.CanAccessChannel(f.ChannelID, member.ID)
 		if err != nil || !ok {
-			s.sendTo(c, proto.Frame{Type: "error", Code: "forbidden", ErrMessage: "cannot post to channel"})
+			s.sendTo(c, proto.Frame{Type: proto.FrameError, Code: proto.CodeForbidden, ErrMessage: "cannot post to channel"})
 			return
 		}
 		msg, err := s.store.AppendMessage(proto.Message{
@@ -581,17 +581,17 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 			HopCount:    max(0, f.HopCount),
 		})
 		if err != nil {
-			s.sendTo(c, proto.Frame{Type: "error", Code: "store_error", ErrMessage: err.Error()})
+			s.sendTo(c, proto.Frame{Type: proto.FrameError, Code: proto.CodeStoreError, ErrMessage: err.Error()})
 			return
 		}
-		out := proto.Frame{Type: "message.new", Message: &msg}
+		out := proto.Frame{Type: proto.FrameMessageNew, Message: &msg}
 		if dmPair != "" {
 			s.broadcastMembers(strings.Split(dmPair, ":"), out)
 		} else {
 			s.broadcastScoped(roleScope, out)
 		}
 
-	case "typing":
+	case proto.FrameTyping:
 		ok, dmPair, roleScope, err := s.store.CanAccessChannel(f.ChannelID, member.ID)
 		if err != nil || !ok {
 			return
@@ -601,7 +601,7 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 			senderType = "human"
 		}
 		out := proto.Frame{
-			Type:       "typing",
+			Type:       proto.FrameTyping,
 			ChannelID:  f.ChannelID,
 			MemberID:   member.ID,
 			SenderName: member.DisplayName,
@@ -614,34 +614,34 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 			s.broadcastScopedExcept(c, roleScope, out)
 		}
 
-	case "channel.read":
+	case proto.FrameChannelRead:
 		ok, _, _, err := s.store.CanAccessChannel(f.ChannelID, member.ID)
 		if err != nil || !ok {
 			return
 		}
 		_ = s.store.MarkRead(member.ID, f.ChannelID, f.Seq)
 
-	case "channel.create":
+	case proto.FrameChannelCreate:
 		ch, err := s.store.CreateChannel(f.Name)
 		if err != nil {
-			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_channel", ErrMessage: err.Error()})
+			s.sendTo(c, proto.Frame{Type: proto.FrameError, Code: proto.CodeBadChannel, ErrMessage: err.Error()})
 			return
 		}
-		s.broadcastAll(proto.Frame{Type: "channel.new", Channel: &ch})
+		s.broadcastAll(proto.Frame{Type: proto.FrameChannelNew, Channel: &ch})
 
-	case "dm.open":
+	case proto.FrameDMOpen:
 		ch, created, err := s.store.OpenDM(member.ID, f.PeerID)
 		if err != nil {
-			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_dm", ErrMessage: err.Error()})
+			s.sendTo(c, proto.Frame{Type: proto.FrameError, Code: proto.CodeBadDM, ErrMessage: err.Error()})
 			return
 		}
-		s.sendTo(c, proto.Frame{Type: "channel.new", Channel: &ch})
+		s.sendTo(c, proto.Frame{Type: proto.FrameChannelNew, Channel: &ch})
 		if created {
 			peerCh := ch
 			peerCh.PeerID = member.ID
 			peerCh.PeerName = member.DisplayName
 			peerCh.Name = member.DisplayName
-			s.broadcastMembers([]string{f.PeerID}, proto.Frame{Type: "channel.new", Channel: &peerCh})
+			s.broadcastMembers([]string{f.PeerID}, proto.Frame{Type: proto.FrameChannelNew, Channel: &peerCh})
 		}
 	}
 }
@@ -778,7 +778,7 @@ func (s *Server) removeClient(c *client) {
 	}
 	s.mu.Unlock()
 	if !stillOnline {
-		s.broadcastAll(proto.Frame{Type: "presence.update", MemberID: c.member.ID, Online: false})
+		s.broadcastAll(proto.Frame{Type: proto.FramePresenceUpdate, MemberID: c.member.ID, Online: false})
 	}
 }
 

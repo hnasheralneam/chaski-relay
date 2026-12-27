@@ -4,10 +4,6 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
-	"errors"
-	"fmt"
-	"net/url"
-	"strings"
 	"time"
 )
 
@@ -30,23 +26,11 @@ func ChallengePayload(nonce, serverFingerprint string) []byte {
 	return []byte(nonce + "|" + serverFingerprint)
 }
 
-func EncodeKey(b []byte) string          { return base64.RawURLEncoding.EncodeToString(b) }
-func DecodeKey(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString(s) }
+// EncodeKey encodes a public key, private key, or signature for the wire.
+func EncodeKey(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
-// FormatInvite builds a shareable invite URI for a server URL and invite code.
-func FormatInvite(publicURL, code string) string {
-	u, err := url.Parse(strings.TrimSpace(publicURL))
-	if err != nil || u.Host == "" {
-		return fmt.Sprintf("chaski://%s?invite=%s", strings.TrimSpace(publicURL), url.QueryEscape(code))
-	}
-	scheme := "chaski"
-	if u.Scheme == "http" || u.Scheme == "ws" {
-		scheme = "ws"
-	}
-	q := u.Query()
-	q.Set("invite", code)
-	return (&url.URL{Scheme: scheme, Host: u.Host, Path: u.Path, RawQuery: q.Encode()}).String()
-}
+// DecodeKey decodes a base64url value from the wire or identity file.
+func DecodeKey(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString(s) }
 
 // Frame is the generic envelope for WebSocket messages.
 type Frame struct {
@@ -129,15 +113,4 @@ type Message struct {
 	ReplyTo     int64        `json:"reply_to,omitempty"`
 	HopCount    int          `json:"hop_count"`
 	CreatedAt   time.Time    `json:"created_at"`
-}
-
-func ValidateDisplayName(s string) (string, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "", errors.New("display name is required")
-	}
-	if len([]rune(s)) > MaxNameRunes {
-		return "", fmt.Errorf("display name exceeds %d characters", MaxNameRunes)
-	}
-	return s, nil
 }

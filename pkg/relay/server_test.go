@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hnasheralneam/chaski-relay/pkg/proto"
+	"github.com/hnasheralneam/chaski-relay/proto"
 
 	"github.com/gorilla/websocket"
 )
@@ -147,6 +147,89 @@ func TestRelayHandshakeChatDMAndBackfill(t *testing.T) {
 	resp.Body.Close()
 	if len(out.Messages) != 1 || out.Messages[0].Body != "hello club" {
 		t.Fatalf("unexpected backfill messages: %+v", out.Messages)
+	}
+}
+
+func TestSequenceOrderingAndSharedMessageValidation(t *testing.T) {
+	st, err := OpenStore(t.TempDir(), "Cycling Club")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	invite, err := st.CreateInvite(1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(st, "test", "", "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	conn, _ := dialAndAuth(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/v1/ws", pub, priv, "Alice", invite)
+	defer conn.Close()
+
+	readType := func(want string) proto.Frame {
+		t.Helper()
+		for i := 0; i < 10; i++ {
+			var f proto.Frame
+			if err := conn.ReadJSON(&f); err != nil {
+				t.Fatalf("read frame: %v", err)
+			}
+			if f.Type == want {
+				return f
+			}
+		}
+		t.Fatalf("did not receive %s", want)
+		return proto.Frame{}
+	}
+	sendMessage := func(channelID, body string) proto.Frame {
+		t.Helper()
+		if err := conn.WriteJSON(proto.Frame{
+			Type: proto.FrameMessageSend, ChannelID: channelID, SenderType: "human", Body: body,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return readType(proto.FrameMessageNew)
+	}
+
+	if err := conn.WriteJSON(proto.Frame{Type: proto.FrameChannelCreate, Name: "routes"}); err != nil {
+		t.Fatal(err)
+	}
+	readType(proto.FrameChannelNew)
+
+	first := sendMessage("general", "  first  ")
+	second := sendMessage("routes", "second")
+	third := sendMessage("general", "third")
+	if first.Message == nil || second.Message == nil || third.Message == nil {
+		t.Fatal("message.new frame did not contain a message")
+	}
+	if first.Message.Body != "first" {
+		t.Fatalf("stored body = %q, want trimmed body", first.Message.Body)
+	}
+	if !(first.Message.Seq < second.Message.Seq && second.Message.Seq < third.Message.Seq) {
+		t.Fatalf("sequence numbers are not increasing: %d, %d, %d",
+			first.Message.Seq, second.Message.Seq, third.Message.Seq)
+	}
+	if third.Message.Seq-second.Message.Seq != 1 {
+		t.Fatalf("consecutive stored messages are not consecutive: %d, %d",
+			second.Message.Seq, third.Message.Seq)
+	}
+	if first.Message.Seq+1 != second.Message.Seq {
+		t.Fatalf("messages in another channel did not consume a global sequence: %d, %d",
+			first.Message.Seq, second.Message.Seq)
+	}
+
+	if err := conn.WriteJSON(proto.Frame{
+		Type: proto.FrameMessageSend, ChannelID: "general", SenderType: "human",
+		Body: strings.Repeat("a", proto.MaxBodyBytes+1),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	errFrame := readType(proto.FrameError)
+	if errFrame.Code != proto.CodeBadBody {
+		t.Fatalf("code = %q, want %q", errFrame.Code, proto.CodeBadBody)
 	}
 }
 
