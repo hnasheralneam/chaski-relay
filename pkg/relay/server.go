@@ -2,11 +2,13 @@ package relay
 
 import (
 	"cmp"
+	"context"
 	"crypto/ed25519"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"slices"
@@ -21,11 +23,17 @@ import (
 )
 
 const (
-	wsReadLimit    = 32 << 10
-	wsWriteTimeout = 10 * time.Second
-	wsPingInterval = 30 * time.Second
-	rateWindow     = time.Minute
-	rateLimitMsgs  = 30
+	wsReadLimit           = 6*proto.MaxBodyBytes + 16<<10
+	wsWriteTimeout        = 10 * time.Second
+	wsPingInterval        = 30 * time.Second
+	rateWindow            = time.Minute
+	rateLimitMsgs         = 30
+	rateLimitCtrl         = 20
+	rateLimitEphemeral    = 120
+	rateLimitUploads      = 20
+	unlinkedAttachmentTTL = time.Hour
+	attachmentPurgeEvery  = 10 * time.Minute
+	maxRateBuckets        = 4096
 )
 
 type Server struct {
@@ -35,18 +43,82 @@ type Server struct {
 	publicURL  string
 	upgrader   websocket.Upgrader
 
+	wsWG    sync.WaitGroup
 	mu      sync.RWMutex
+	closed  bool
+	conns   map[*websocket.Conn]struct{}
 	clients map[*client]struct{}
 	tokens  map[string]string // session_token -> member_id
+
+	uploadLimiter *memberRateLimiter
+	purgeMu       sync.Mutex
+	lastPurge     time.Time
+}
+
+type memberRateLimiter struct {
+	mu      sync.Mutex
+	window  time.Duration
+	limit   int
+	buckets map[string][]time.Time
+	lastGC  time.Time
+}
+
+func newMemberRateLimiter(window time.Duration, limit int) *memberRateLimiter {
+	return &memberRateLimiter{
+		window:  window,
+		limit:   limit,
+		buckets: make(map[string][]time.Time),
+	}
+}
+
+func (l *memberRateLimiter) allow(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-l.window)
+	if now.Sub(l.lastGC) >= l.window || len(l.buckets) > maxRateBuckets {
+		for k, times := range l.buckets {
+			kept := times[:0]
+			for _, t := range times {
+				if t.After(cutoff) {
+					kept = append(kept, t)
+				}
+			}
+			if len(kept) == 0 {
+				delete(l.buckets, k)
+			} else {
+				l.buckets[k] = kept
+			}
+		}
+		l.lastGC = now
+	}
+	if _, exists := l.buckets[key]; !exists && len(l.buckets) >= maxRateBuckets {
+		return false
+	}
+	times := l.buckets[key]
+	kept := times[:0]
+	for _, t := range times {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= l.limit {
+		l.buckets[key] = kept
+		return false
+	}
+	l.buckets[key] = append(kept, now)
+	return true
 }
 
 type client struct {
-	conn     *websocket.Conn
-	member   proto.Member
-	token    string
-	send     chan []byte
-	rateMu   sync.Mutex
-	msgTimes []time.Time
+	conn      *websocket.Conn
+	member    proto.Member
+	token     string
+	send      chan []byte
+	rateMu    sync.Mutex
+	msgTimes  []time.Time
+	ctrlTimes []time.Time
+	ephTimes  []time.Time
 }
 
 func NewServer(st *Store, version, adminToken, publicURL string) *Server {
@@ -54,13 +126,15 @@ func NewServer(st *Store, version, adminToken, publicURL string) *Server {
 		st.SetAdminManaged(true)
 	}
 	return &Server{
-		store:      st,
-		version:    version,
-		adminToken: adminToken,
-		publicURL:  publicURL,
-		upgrader:   websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
-		clients:    make(map[*client]struct{}),
-		tokens:     make(map[string]string),
+		store:         st,
+		version:       version,
+		adminToken:    adminToken,
+		publicURL:     publicURL,
+		upgrader:      websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
+		conns:         make(map[*websocket.Conn]struct{}),
+		clients:       make(map[*client]struct{}),
+		tokens:        make(map[string]string),
+		uploadLimiter: newMemberRateLimiter(rateWindow, rateLimitUploads),
 	}
 }
 
@@ -133,15 +207,18 @@ func (s *Server) CreateInvite(opts InviteOpts) (code, inviteURI string, err erro
 	return code, inviteURI, nil
 }
 
-// SyncRoleChannels ensures role-scoped channels exist and pushes new channels to eligible online clients.
+// SyncRoleChannels ensures role-scoped channels exist and pushes new or re-scoped channels to eligible online clients.
 func (s *Server) SyncRoleChannels(roles []string) ([]proto.Channel, error) {
-	created, err := s.store.SyncRoleChannels(roles)
+	created, rescoped, err := s.store.syncRoleChannels(roles)
 	if err != nil {
 		return nil, err
 	}
 	for _, ch := range created {
 		chCopy := ch
 		s.broadcastScoped(chCopy.RoleScope, proto.Frame{Type: "channel.new", Channel: &chCopy})
+	}
+	if len(rescoped) > 0 {
+		s.broadcastChannelsSync()
 	}
 	return created, nil
 }
@@ -334,12 +411,28 @@ func (s *Server) handleAdminRevokeMember(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": ids})
 }
 
+func (s *Server) maybePurgeUnlinkedAttachments() {
+	s.purgeMu.Lock()
+	if time.Since(s.lastPurge) < attachmentPurgeEvery {
+		s.purgeMu.Unlock()
+		return
+	}
+	s.lastPurge = time.Now()
+	s.purgeMu.Unlock()
+	_, _ = s.store.PurgeUnlinkedAttachments(unlinkedAttachmentTTL)
+}
+
 func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
 	memberID := s.sessionMember(r)
 	if memberID == "" {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	if !s.uploadLimiter.allow(memberID) {
+		writeErr(w, http.StatusTooManyRequests, "upload rate limit exceeded")
+		return
+	}
+	s.maybePurgeUnlinkedAttachments()
 	r.Body = http.MaxBytesReader(w, r.Body, proto.MaxAttachmentBytes+64*1024)
 	var name, contentType string
 	var data []byte
@@ -348,6 +441,9 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		if err := r.ParseMultipartForm(proto.MaxAttachmentBytes); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid multipart upload")
 			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
 		}
 		f, hdr, err := r.FormFile("file")
 		if err != nil {
@@ -392,7 +488,7 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	att, uploaderID, channelID, data, err := s.store.GetAttachmentWithAccess(r.PathValue("id"))
+	att, uploaderID, channelID, err := s.store.GetAttachmentMeta(r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "attachment not found")
 		return
@@ -409,7 +505,18 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	writeAttachment(w, att, data)
+	f, err := s.store.OpenAttachmentBlob(att.ID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "attachment not found")
+		return
+	}
+	defer f.Close()
+	setAttachmentHeaders(w, att)
+	var modTime time.Time
+	if fi, err := f.Stat(); err == nil {
+		modTime = fi.ModTime()
+	}
+	http.ServeContent(w, r, cleanAttachmentName(att.Name), modTime, f)
 }
 
 // safeAttachmentTypes are the only content types served as themselves. A member can upload any bytes with any type;
@@ -418,9 +525,7 @@ var safeAttachmentTypes = map[string]bool{
 	"image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true, "image/avif": true,
 }
 
-// writeAttachment serves an upload as a download. Raster images keep their type so clients can show them; everything
-// else is inert. The response never includes the uploader's Content-Disposition.
-func writeAttachment(w http.ResponseWriter, att proto.Attachment, data []byte) {
+func setAttachmentHeaders(w http.ResponseWriter, att proto.Attachment) {
 	ct := strings.ToLower(strings.TrimSpace(strings.Split(att.ContentType, ";")[0]))
 	if safeAttachmentTypes[ct] {
 		w.Header().Set("Content-Type", ct)
@@ -431,6 +536,12 @@ func writeAttachment(w http.ResponseWriter, att proto.Attachment, data []byte) {
 	w.Header().Set("Content-Disposition", cmp.Or(disposition, "attachment"))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=86400")
+}
+
+// writeAttachment serves an upload as a download. Raster images keep their type so clients can show them; everything
+// else is inert. The response never includes the uploader's Content-Disposition.
+func writeAttachment(w http.ResponseWriter, att proto.Attachment, data []byte) {
+	setAttachmentHeaders(w, att)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }
@@ -474,12 +585,63 @@ func (s *Server) onlineMemberSet() map[string]bool {
 	return out
 }
 
+// Close closes all active WebSocket connections and waits for handleWS and writeLoop goroutines to exit,
+// returning ctx.Err() if the context expires before they finish.
+func (s *Server) Close(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	conns := make([]*websocket.Conn, 0, len(s.conns))
+	for conn := range s.conns {
+		conns = append(conns, conn)
+	}
+	s.mu.Unlock()
+
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		s.wsWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	s.wsWG.Add(1)
+	s.mu.Unlock()
+	defer s.wsWG.Done()
+
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
-	defer conn.Close()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	s.conns[conn] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+		_ = conn.Close()
+	}()
 	conn.SetReadLimit(wsReadLimit)
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 
@@ -555,6 +717,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		online[existing.member.ID] = true
 	}
 	s.mu.Unlock()
+
+	// Re-check ban status after registering c so a concurrent RevokeMember cannot miss this socket.
+	if banned, err := s.store.IsMemberBanned(member.ID); err != nil || banned {
+		s.mu.Lock()
+		if _, ok := s.clients[c]; ok {
+			delete(s.clients, c)
+			delete(s.tokens, c.token)
+			close(c.send)
+		}
+		s.mu.Unlock()
+		_ = conn.WriteJSON(proto.Frame{Type: "error", Code: "revoked", ErrMessage: "membership revoked"})
+		return
+	}
 	defer s.removeClient(c)
 
 	for i := range members {
@@ -562,7 +737,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	member.Online = true
 
-	go c.writeLoop()
+	s.wsWG.Add(1)
+	go func() {
+		defer s.wsWG.Done()
+		c.writeLoop()
+	}()
 
 	s.sendTo(c, proto.Frame{
 		Type:              "ready",
@@ -588,6 +767,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	for {
 		var f proto.Frame
 		if err := conn.ReadJSON(&f); err != nil {
+			if errors.Is(err, websocket.ErrReadLimit) {
+				_ = conn.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.CloseMessageTooBig, "frame exceeds read limit"),
+					time.Now().Add(wsWriteTimeout))
+				log.Printf("ws read limit exceeded for member %s", member.ID)
+			}
 			return
 		}
 		_ = extend("")
@@ -645,6 +830,9 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 		}
 
 	case "typing":
+		if !c.allowEphemeral() {
+			return
+		}
 		ok, dmPair, roleScope, err := s.store.CanAccessChannel(f.ChannelID, member.ID)
 		if err != nil || !ok {
 			return
@@ -668,6 +856,9 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 		}
 
 	case "channel.read":
+		if !c.allowEphemeral() {
+			return
+		}
 		ok, _, _, err := s.store.CanAccessChannel(f.ChannelID, member.ID)
 		if err != nil || !ok {
 			return
@@ -675,6 +866,14 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 		_ = s.store.MarkRead(member.ID, f.ChannelID, f.Seq)
 
 	case "channel.create":
+		if !c.allowControl() {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "rate_limited", ErrMessage: "slow down"})
+			return
+		}
+		if s.store.isAdminManaged() && member.Role != "admin" {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "forbidden", ErrMessage: "only admins can create channels"})
+			return
+		}
 		ch, err := s.store.CreateChannel(f.Name)
 		if err != nil {
 			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_channel", ErrMessage: err.Error()})
@@ -682,7 +881,59 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 		}
 		s.broadcastAll(proto.Frame{Type: "channel.new", Channel: &ch})
 
+	case "channel.rename":
+		if !c.allowControl() {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "rate_limited", ErrMessage: "slow down"})
+			return
+		}
+		if member.Role != "admin" {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "forbidden", ErrMessage: "only admins can rename channels"})
+			return
+		}
+		ok, _, roleScope, err := s.store.CanAccessChannel(f.ChannelID, member.ID)
+		if err != nil || !ok {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_channel", ErrMessage: "channel not found"})
+			return
+		}
+		if roleScope != "" {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "forbidden", ErrMessage: "cannot rename role-scoped channel"})
+			return
+		}
+		if _, err := s.store.RenameChannel(f.ChannelID, f.Name); err != nil {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_channel", ErrMessage: err.Error()})
+			return
+		}
+		s.broadcastChannelsSync()
+
+	case "channel.delete":
+		if !c.allowControl() {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "rate_limited", ErrMessage: "slow down"})
+			return
+		}
+		if member.Role != "admin" {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "forbidden", ErrMessage: "only admins can delete channels"})
+			return
+		}
+		ok, _, roleScope, err := s.store.CanAccessChannel(f.ChannelID, member.ID)
+		if err != nil || !ok {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_channel", ErrMessage: "channel not found"})
+			return
+		}
+		if roleScope != "" {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "forbidden", ErrMessage: "cannot delete role-scoped channel"})
+			return
+		}
+		if err := s.store.DeleteChannel(f.ChannelID); err != nil {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_channel", ErrMessage: err.Error()})
+			return
+		}
+		s.broadcastChannelsSync()
+
 	case "dm.open":
+		if !c.allowControl() {
+			s.sendTo(c, proto.Frame{Type: "error", Code: "rate_limited", ErrMessage: "slow down"})
+			return
+		}
 		ch, created, err := s.store.OpenDM(member.ID, f.PeerID)
 		if err != nil {
 			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_dm", ErrMessage: err.Error()})
@@ -699,23 +950,35 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 	}
 }
 
-func (c *client) allowMessage() bool {
+func (c *client) allowEvent(times *[]time.Time, limit int) bool {
 	c.rateMu.Lock()
 	defer c.rateMu.Unlock()
 	now := time.Now()
 	cutoff := now.Add(-rateWindow)
-	kept := c.msgTimes[:0]
-	for _, t := range c.msgTimes {
+	kept := (*times)[:0]
+	for _, t := range *times {
 		if t.After(cutoff) {
 			kept = append(kept, t)
 		}
 	}
-	c.msgTimes = kept
-	if len(c.msgTimes) >= rateLimitMsgs {
+	*times = kept
+	if len(*times) >= limit {
 		return false
 	}
-	c.msgTimes = append(c.msgTimes, now)
+	*times = append(*times, now)
 	return true
+}
+
+func (c *client) allowMessage() bool {
+	return c.allowEvent(&c.msgTimes, rateLimitMsgs)
+}
+
+func (c *client) allowControl() bool {
+	return c.allowEvent(&c.ctrlTimes, rateLimitCtrl)
+}
+
+func (c *client) allowEphemeral() bool {
+	return c.allowEvent(&c.ephTimes, rateLimitEphemeral)
 }
 
 func (s *Server) sendTo(c *client, f proto.Frame) {
@@ -733,6 +996,33 @@ func (s *Server) sendTo(c *client, f proto.Frame) {
 	select {
 	case c.send <- data:
 	default:
+	}
+}
+
+func (s *Server) broadcastChannelsSync() {
+	type target struct {
+		c        *client
+		memberID string
+	}
+	s.mu.RLock()
+	targets := make([]target, 0, len(s.clients))
+	memberIDs := make([]string, 0, len(s.clients))
+	for c := range s.clients {
+		targets = append(targets, target{c: c, memberID: c.member.ID})
+		memberIDs = append(memberIDs, c.member.ID)
+	}
+	s.mu.RUnlock()
+	if len(targets) == 0 {
+		return
+	}
+	byMember, err := s.store.ListChannelsForMembers(memberIDs)
+	if err != nil {
+		return
+	}
+	for _, t := range targets {
+		if chs, ok := byMember[t.memberID]; ok {
+			s.sendTo(t.c, proto.Frame{Type: "channels.sync", Channels: chs})
+		}
 	}
 }
 
