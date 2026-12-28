@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"chaski-relay/pkg/proto"
+	"github.com/hnasheralneam/chaski-relay/proto"
 
 	"github.com/gorilla/websocket"
 )
@@ -147,6 +147,89 @@ func TestRelayHandshakeChatDMAndBackfill(t *testing.T) {
 	resp.Body.Close()
 	if len(out.Messages) != 1 || out.Messages[0].Body != "hello club" {
 		t.Fatalf("unexpected backfill messages: %+v", out.Messages)
+	}
+}
+
+func TestSequenceOrderingAndSharedMessageValidation(t *testing.T) {
+	st, err := OpenStore(t.TempDir(), "Cycling Club")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	invite, err := st.CreateInvite(1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(st, "test", "", "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	conn, _ := dialAndAuth(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/v1/ws", pub, priv, "Alice", invite)
+	defer conn.Close()
+
+	readType := func(want string) proto.Frame {
+		t.Helper()
+		for i := 0; i < 10; i++ {
+			var f proto.Frame
+			if err := conn.ReadJSON(&f); err != nil {
+				t.Fatalf("read frame: %v", err)
+			}
+			if f.Type == want {
+				return f
+			}
+		}
+		t.Fatalf("did not receive %s", want)
+		return proto.Frame{}
+	}
+	sendMessage := func(channelID, body string) proto.Frame {
+		t.Helper()
+		if err := conn.WriteJSON(proto.Frame{
+			Type: proto.FrameMessageSend, ChannelID: channelID, SenderType: "human", Body: body,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return readType(proto.FrameMessageNew)
+	}
+
+	if err := conn.WriteJSON(proto.Frame{Type: proto.FrameChannelCreate, Name: "routes"}); err != nil {
+		t.Fatal(err)
+	}
+	readType(proto.FrameChannelNew)
+
+	first := sendMessage("general", "  first  ")
+	second := sendMessage("routes", "second")
+	third := sendMessage("general", "third")
+	if first.Message == nil || second.Message == nil || third.Message == nil {
+		t.Fatal("message.new frame did not contain a message")
+	}
+	if first.Message.Body != "first" {
+		t.Fatalf("stored body = %q, want trimmed body", first.Message.Body)
+	}
+	if !(first.Message.Seq < second.Message.Seq && second.Message.Seq < third.Message.Seq) {
+		t.Fatalf("sequence numbers are not increasing: %d, %d, %d",
+			first.Message.Seq, second.Message.Seq, third.Message.Seq)
+	}
+	if third.Message.Seq-second.Message.Seq != 1 {
+		t.Fatalf("consecutive stored messages are not consecutive: %d, %d",
+			second.Message.Seq, third.Message.Seq)
+	}
+	if first.Message.Seq+1 != second.Message.Seq {
+		t.Fatalf("messages in another channel did not consume a global sequence: %d, %d",
+			first.Message.Seq, second.Message.Seq)
+	}
+
+	if err := conn.WriteJSON(proto.Frame{
+		Type: proto.FrameMessageSend, ChannelID: "general", SenderType: "human",
+		Body: strings.Repeat("a", proto.MaxBodyBytes+1),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	errFrame := readType(proto.FrameError)
+	if errFrame.Code != proto.CodeBadBody {
+		t.Fatalf("code = %q, want %q", errFrame.Code, proto.CodeBadBody)
 	}
 }
 
@@ -376,5 +459,214 @@ func TestSetServerNameAndChannelNormalization(t *testing.T) {
 	}
 	if _, err := st.CreateChannel("product-updates"); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("expected friendly duplicate error, got %v", err)
+	}
+}
+
+func TestAttachmentOwnershipDownloadAccessAndPresence(t *testing.T) {
+	st, err := OpenStore(t.TempDir(), "Org Chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	srv := NewServer(st, "test", "adm-tok", "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/ws"
+	if _, err := st.CreateScopedChannel("engineering", "engineering"); err != nil {
+		t.Fatal(err)
+	}
+	aliceCode, _, err := srv.CreateInvite(InviteOpts{
+		MaxUses: 1, ExternalUser: "alice", DisplayName: "Alice", Roles: []string{"engineering"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobCode, _, err := srv.CreateInvite(InviteOpts{
+		MaxUses: 1, ExternalUser: "bob", DisplayName: "Bob", Roles: []string{"sales"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, aliceReady := connectPeer(t, wsURL, "Alice", aliceCode)
+	defer alice.Close()
+	bob, bobReady := connectPeer(t, wsURL, "Bob", bobCode)
+
+	upload := func(token, name, body string) proto.Attachment {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/attachments", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Filename", name)
+		req.Header.Set("Content-Type", "text/plain")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("upload: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("upload status = %d", resp.StatusCode)
+		}
+		var att proto.Attachment
+		if err := json.NewDecoder(resp.Body).Decode(&att); err != nil {
+			t.Fatal(err)
+		}
+		return att
+	}
+	downloadStatus := func(token, id string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/v1/attachments/"+id, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("download: %v", err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	readType := func(conn *websocket.Conn, want string) proto.Frame {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for i := 0; i < 20; i++ {
+			var f proto.Frame
+			if err := conn.ReadJSON(&f); err != nil {
+				t.Fatalf("read %s: %v", want, err)
+			}
+			if f.Type == want {
+				return f
+			}
+		}
+		t.Fatalf("did not receive %s", want)
+		return proto.Frame{}
+	}
+	send := func(conn *websocket.Conn, channelID, body string, hop int, atts ...proto.Attachment) proto.Frame {
+		t.Helper()
+		if err := conn.WriteJSON(proto.Frame{
+			Type: proto.FrameMessageSend, ChannelID: channelID, SenderType: "human",
+			Body: body, HopCount: hop, Attachments: atts,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return readType(conn, proto.FrameMessageNew)
+	}
+
+	aliceAtt := upload(aliceReady.SessionToken, "diagram.txt", "diagram bytes")
+	bobAtt := upload(bobReady.SessionToken, "notes.txt", "note bytes")
+
+	// An unlinked attachment is downloadable only by its uploader.
+	if got := downloadStatus(bobReady.SessionToken, aliceAtt.ID); got != http.StatusForbidden {
+		t.Fatalf("unlinked attachment download by another member = %d, want 403", got)
+	}
+	if got := downloadStatus(aliceReady.SessionToken, aliceAtt.ID); got != http.StatusOK {
+		t.Fatalf("uploader attachment download = %d, want 200", got)
+	}
+
+	// Another member cannot claim an unlinked attachment.
+	if err := bob.WriteJSON(proto.Frame{
+		Type: proto.FrameMessageSend, ChannelID: "general", SenderType: "human",
+		Body: "claim", Attachments: []proto.Attachment{aliceAtt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if errFrame := readType(bob, proto.FrameError); errFrame.Code != proto.CodeBadAttachment {
+		t.Fatalf("unlinked attachment error = %q, want %q", errFrame.Code, proto.CodeBadAttachment)
+	}
+
+	// The owner can bind it to a channel, and an already-bound attachment cannot be moved.
+	first := send(alice, "engineering", "diagram", 0, aliceAtt)
+	if first.Message == nil || len(first.Message.Attachments) != 1 {
+		t.Fatalf("expected attachment message, got %+v", first)
+	}
+	if got := downloadStatus(bobReady.SessionToken, aliceAtt.ID); got != http.StatusForbidden {
+		t.Fatalf("role-scoped attachment download = %d, want 403", got)
+	}
+	if got := downloadStatus(aliceReady.SessionToken, aliceAtt.ID); got != http.StatusOK {
+		t.Fatalf("role-scoped attachment owner download = %d, want 200", got)
+	}
+	if err := alice.WriteJSON(proto.Frame{
+		Type: proto.FrameMessageSend, ChannelID: "general", SenderType: "human",
+		Body: "move", Attachments: []proto.Attachment{aliceAtt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if errFrame := readType(alice, proto.FrameError); errFrame.Code != proto.CodeBadAttachment {
+		t.Fatalf("cross-channel attachment error = %q, want %q", errFrame.Code, proto.CodeBadAttachment)
+	}
+
+	// Another member's own unlinked attachment is valid for that member.
+	if second := send(bob, "general", "notes", 0, bobAtt); second.Message == nil || len(second.Message.Attachments) != 1 {
+		t.Fatalf("expected Bob's attachment message, got %+v", second)
+	}
+	// Consume Alice's copy of Bob's message before checking the next message Alice sends.
+	_ = readType(alice, proto.FrameMessageNew)
+
+	// The server caps hop_count instead of trusting client input.
+	high := send(alice, "general", "high hops", 100)
+	if high.Message == nil || high.Message.HopCount != proto.MaxHopCount {
+		t.Fatalf("hop_count = %+v, want %d", high.Message, proto.MaxHopCount)
+	}
+	low := send(alice, "general", "low hops", -5)
+	if low.Message == nil || low.Message.HopCount != 0 {
+		t.Fatalf("hop_count = %+v, want 0", low.Message)
+	}
+
+	// Going offline is explicit so receivers do not have to infer it from an absent field.
+	_ = bob.Close()
+	_ = alice.SetReadDeadline(time.Now().Add(2 * time.Second))
+	found := false
+	for i := 0; i < 20; i++ {
+		var f proto.Frame
+		if err := alice.ReadJSON(&f); err != nil {
+			t.Fatalf("read presence: %v", err)
+		}
+		if f.Type == proto.FramePresenceUpdate && f.MemberID == bobReady.MemberID {
+			if f.Online == nil || *f.Online {
+				t.Fatalf("offline presence = %+v, want explicit false", f)
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("did not observe Bob going offline")
+	}
+}
+
+func TestAdminManagedAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		adminToken string
+		wantRole   string
+	}{
+		{name: "unmanaged first member is admin", wantRole: "admin"},
+		{name: "admin-managed first member is not promoted", adminToken: "adm-tok", wantRole: "member"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := OpenStore(t.TempDir(), "Org Chat")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			invite, err := st.CreateInvite(1, time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := NewServer(st, "test", tc.adminToken, "")
+			ts := httptest.NewServer(srv.Handler())
+			defer ts.Close()
+			conn, _ := connectPeer(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/v1/ws", "Alice", invite)
+			defer conn.Close()
+			members, err := st.ListMembers()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(members) != 1 || members[0].Role != tc.wantRole {
+				t.Fatalf("members = %+v, want one member with role %q", members, tc.wantRole)
+			}
+		})
 	}
 }

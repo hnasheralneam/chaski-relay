@@ -1,0 +1,1 @@
+{"type":"error","code":"bad_body","error":"message body must be 1..16384 bytes (or include attachments)"}

@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"chaski-relay/pkg/proto"
+	"github.com/hnasheralneam/chaski-relay/proto"
 
 	_ "modernc.org/sqlite"
 )

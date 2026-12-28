@@ -1,9 +1,10 @@
-module chaski-relay
+module github.com/hnasheralneam/chaski-relay
 
 go 1.24
 
 require (
 	github.com/gorilla/websocket v1.5.3
+	github.com/hnasheralneam/chaski-relay/proto v0.1.0
 	modernc.org/sqlite v1.37.0
 )
 

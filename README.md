@@ -26,7 +26,8 @@ On first boot, `chaski-relay` creates `#general` and logs a ready-to-paste invit
 chaski-relay invite --data ./relay-data --public-url https://chat.example.com --uses 10 --expires 168h
 ```
 
-See [PROTOCOL.md](PROTOCOL.md) for the versioned `/v1` wire specification.
+See [proto/PROTOCOL.md](proto/PROTOCOL.md) for the versioned `/v1` wire
+specification.
 
 ## License
 

@@ -2,14 +2,29 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "proto/v*"]
 
 permissions:
   contents: read
 
 jobs:
-  release:
+  protocol:
+    if: ${{ startsWith(github.ref_name, 'proto/v') }}
     runs-on: ubuntu-latest
+    env:
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: proto/go.mod
+      - run: cd proto && go test -race ./...
+
+  release:
+    if: ${{ startsWith(github.ref_name, 'v') }}
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: "off"
     permissions:
       contents: write
     steps:

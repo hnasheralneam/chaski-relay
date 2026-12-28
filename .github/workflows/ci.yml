@@ -16,7 +16,7 @@ jobs:
           go-version-file: go.mod
       - name: Check Go formatting
         run: |
-          unformatted="$(gofmt -l cmd pkg)"
+          unformatted="$(gofmt -l cmd pkg proto)"
           if [ -n "$unformatted" ]; then
             echo "These files need gofmt:" >&2
             echo "$unformatted" >&2
@@ -43,6 +43,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Test the protocol module
+        run: cd proto && go test -race -v ./...
       - run: go test -race -v ./...
       - run: CGO_ENABLED=0 go build ./cmd/chaski-relay
       - run: sh -n install.sh
