@@ -52,7 +52,7 @@ func runServe(args []string) {
 	dataDir := fs.String("data", envOr("CHASKI_RELAY_DATA", "./relay-data"), "SQLite data directory")
 	name := fs.String("name", envOr("CHASKI_RELAY_NAME", "Chaski Group"), "server display name")
 	publicURL := fs.String("public-url", envOr("CHASKI_RELAY_PUBLIC_URL", ""), "public URL used in invite links")
-	adminToken := fs.String("admin-token", envOr("CHASKI_RELAY_ADMIN_TOKEN", ""), "optional admin bearer token for /v1/admin/invites")
+	adminToken := fs.String("admin-token", envOr("CHASKI_RELAY_ADMIN_TOKEN", ""), "optional admin bearer token for /v1/admin/*")
 	_ = fs.Parse(args)
 
 	st, err := relay.OpenStore(*dataDir, *name)
@@ -72,8 +72,11 @@ func runServe(args []string) {
 		}
 		pub := *publicURL
 		if pub == "" {
-			pub = "http://localhost" + *addr
-			if (*addr)[0] != ':' {
+			if *addr == "" {
+				pub = "http://localhost"
+			} else if (*addr)[0] == ':' {
+				pub = "http://localhost" + *addr
+			} else {
 				pub = "http://" + *addr
 			}
 		}
@@ -85,17 +88,22 @@ func runServe(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shCtx)
+		_ = srv.Close(shCtx)
 	}()
 
 	log.Printf("chaski-relay %s (%s, fp=%s) listening on %s", version, st.Info().Name, st.Info().Fingerprint, *addr)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("serve: %v", err)
 	}
+	stop()
+	<-shutdownDone
 }
 
 func runInvite(args []string) {
