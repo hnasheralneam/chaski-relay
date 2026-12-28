@@ -328,7 +328,12 @@ func (s *Store) CreateInvite(maxUses int, expiresIn time.Duration) (string, erro
 	return s.CreateInviteWithOpts(InviteOpts{MaxUses: maxUses, ExpiresIn: expiresIn})
 }
 
+const maxInviteExpiresHours = 87600 // 10 years
+
 func (s *Store) CreateInviteWithOpts(opts InviteOpts) (string, error) {
+	if opts.ExpiresIn > maxInviteExpiresHours*time.Hour {
+		return "", errors.New("invite expiry exceeds maximum allowed duration (87600 hours)")
+	}
 	code := randomToken(18)
 	var exp string
 	if opts.ExpiresIn > 0 {
@@ -409,7 +414,9 @@ func (s *Store) UpsertMember(pub ed25519.PublicKey, displayName, inviteCode stri
 	}
 
 	var memberCount int
-	_ = tx.QueryRow(`SELECT COUNT(*) FROM members`).Scan(&memberCount)
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM members`).Scan(&memberCount); err != nil {
+		return proto.Member{}, false, err
+	}
 	role := "member"
 	if memberCount == 0 && extUser == "" && !s.isAdminManaged() {
 		role = "admin"
@@ -842,6 +849,12 @@ func (s *Store) CreateScopedChannel(name, roleScope string) (proto.Channel, erro
 	return proto.Channel{ID: id, Kind: "channel", Name: slug, RoleScope: roleScope}, nil
 }
 
+// ErrDuplicateChannel is returned when renaming a channel to a name already used by another group channel.
+var ErrDuplicateChannel = errors.New("a channel with that name already exists")
+
+// ErrBadAttachment wraps attachment validation failures returned by AppendMessageWithAttachments.
+var ErrBadAttachment = errors.New("bad attachment")
+
 // RenameChannel updates a non-DM channel's display name while keeping its ID stable.
 func (s *Store) RenameChannel(channelID, newName string) (proto.Channel, error) {
 	slug := channelSlug(newName)
@@ -860,6 +873,16 @@ func (s *Store) RenameChannel(channelID, newName string) (proto.Channel, error) 
 	if ch.Kind != "channel" {
 		return proto.Channel{}, errors.New("only group channels can be renamed")
 	}
+	var dup int
+	if err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM channels WHERE kind = 'channel' AND id != ? AND LOWER(name) = LOWER(?)`,
+		channelID, slug,
+	).Scan(&dup); err != nil {
+		return proto.Channel{}, err
+	}
+	if dup > 0 {
+		return proto.Channel{}, ErrDuplicateChannel
+	}
 	if _, err := s.db.Exec(`UPDATE channels SET name = ? WHERE id = ?`, slug, channelID); err != nil {
 		return proto.Channel{}, fmt.Errorf("rename channel %q: %w", channelID, err)
 	}
@@ -867,10 +890,16 @@ func (s *Store) RenameChannel(channelID, newName string) (proto.Channel, error) 
 	return ch, nil
 }
 
-// DeleteChannel deletes a non-DM channel (except #general). Messages and read markers cascade.
+// DeleteChannel deletes a non-DM channel (except #general). Messages, read markers, and attachments are removed.
 func (s *Store) DeleteChannel(channelID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
 	var kind string
-	err := s.db.QueryRow(`SELECT kind FROM channels WHERE id = ?`, channelID).Scan(&kind)
+	err = tx.QueryRow(`SELECT kind FROM channels WHERE id = ?`, channelID).Scan(&kind)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("channel not found")
@@ -883,8 +912,40 @@ func (s *Store) DeleteChannel(channelID string) error {
 	if channelID == "general" {
 		return errors.New("cannot delete #general")
 	}
-	_, err = s.db.Exec(`DELETE FROM channels WHERE id = ?`, channelID)
-	return err
+	rows, err := tx.Query(`SELECT id FROM attachments WHERE channel_id = ?`, channelID)
+	if err != nil {
+		return err
+	}
+	var attIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		attIDs = append(attIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if _, err := tx.Exec(`DELETE FROM attachments WHERE channel_id = ?`, channelID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM channels WHERE id = ?`, channelID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, id := range attIDs {
+		if id != "" && !strings.ContainsAny(id, "/\\.") {
+			_ = os.Remove(filepath.Join(s.dataDir, "blobs", id))
+		}
+	}
+	return nil
 }
 
 // SyncRoleChannels idempotently ensures a role-scoped channel exists for each role name.
@@ -1136,14 +1197,28 @@ func (s *Store) ValidateAndLinkAttachments(channelID, senderID string, atts []pr
 	if len(atts) == 0 {
 		return nil, nil
 	}
-	if len(atts) > proto.MaxAttachmentsMsg {
-		atts = atts[:proto.MaxAttachmentsMsg]
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	out, err := validateAndLinkAttachmentsTx(tx, channelID, senderID, atts)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func validateAndLinkAttachmentsTx(tx *sql.Tx, channelID, senderID string, atts []proto.Attachment) ([]proto.Attachment, error) {
+	if len(atts) == 0 {
+		return nil, nil
+	}
+	if len(atts) > proto.MaxAttachmentsMsg {
+		atts = atts[:proto.MaxAttachmentsMsg]
+	}
 	out := make([]proto.Attachment, 0, len(atts))
 	for _, ref := range atts {
 		if ref.ID == "" || strings.ContainsAny(ref.ID, "/\\.") {
@@ -1171,13 +1246,36 @@ func (s *Store) ValidateAndLinkAttachments(channelID, senderID string, atts []pr
 		}
 		out = append(out, att)
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
 	return out, nil
 }
 
-func (s *Store) AppendMessage(m proto.Message) (proto.Message, error) {
+// AppendMessageWithAttachments validates/links any attachments and inserts the message in a single DB transaction
+// so a failed message insert cannot leave orphaned linked attachments.
+func (s *Store) AppendMessageWithAttachments(m proto.Message) (proto.Message, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return proto.Message{}, err
+	}
+	defer tx.Rollback()
+	if len(m.Attachments) > 0 {
+		linked, err := validateAndLinkAttachmentsTx(tx, m.ChannelID, m.SenderID, m.Attachments)
+		if err != nil {
+			return proto.Message{}, fmt.Errorf("%w: %w", ErrBadAttachment, err)
+		}
+		m.Attachments = linked
+	}
+	msg, err := appendMessageTx(tx, m)
+	if err != nil {
+		return proto.Message{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return proto.Message{}, err
+	}
+	_ = s.MarkRead(msg.SenderID, msg.ChannelID, msg.Seq)
+	return msg, nil
+}
+
+func appendMessageTx(tx *sql.Tx, m proto.Message) (proto.Message, error) {
 	now := time.Now().UTC()
 	attJSON := "[]"
 	if len(m.Attachments) > 0 {
@@ -1187,7 +1285,7 @@ func (s *Store) AppendMessage(m proto.Message) (proto.Message, error) {
 		b, _ := json.Marshal(m.Attachments)
 		attJSON = string(b)
 	}
-	res, err := s.db.Exec(
+	res, err := tx.Exec(
 		`INSERT INTO messages(channel_id, sender_id, sender_name, sender_type, body, attachments_json, reply_to, hop_count, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.ChannelID, m.SenderID, m.SenderName, m.SenderType, m.Body, attJSON, m.ReplyTo, m.HopCount, now.Format(time.RFC3339Nano),
 	)
@@ -1200,8 +1298,24 @@ func (s *Store) AppendMessage(m proto.Message) (proto.Message, error) {
 	}
 	m.Seq = seq
 	m.CreatedAt = now
-	_ = s.MarkRead(m.SenderID, m.ChannelID, seq)
 	return m, nil
+}
+
+func (s *Store) AppendMessage(m proto.Message) (proto.Message, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return proto.Message{}, err
+	}
+	defer tx.Rollback()
+	msg, err := appendMessageTx(tx, m)
+	if err != nil {
+		return proto.Message{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return proto.Message{}, err
+	}
+	_ = s.MarkRead(msg.SenderID, msg.ChannelID, msg.Seq)
+	return msg, nil
 }
 
 func (s *Store) ListMessages(channelID string, afterSeq int64, limit int) ([]proto.Message, error) {

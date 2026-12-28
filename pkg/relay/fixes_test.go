@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -603,5 +604,236 @@ func TestServerCloseDrainsWSConnections(t *testing.T) {
 	}
 	if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 after Close, got resp=%v err=%v", resp, err)
+	}
+}
+
+func TestSlowClientDisconnected(t *testing.T) {
+	st, err := OpenStore(t.TempDir(), "SlowClient")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	srv := NewServer(st, "test", "", "")
+
+	addFull := func(tok, id, role string) *client {
+		c := &client{
+			token:  tok,
+			member: proto.Member{ID: id, Role: role},
+			send:   make(chan []byte, 1),
+		}
+		c.send <- []byte(`{}`)
+		srv.mu.Lock()
+		srv.clients[c] = struct{}{}
+		srv.tokens[tok] = id
+		srv.mu.Unlock()
+		return c
+	}
+
+	checkDropped := func(name string, c *client) {
+		t.Helper()
+		srv.mu.RLock()
+		_, still := srv.clients[c]
+		srv.mu.RUnlock()
+		if still {
+			t.Fatalf("%s: expected slow client to be removed", name)
+		}
+		<-c.send
+		if _, ok := <-c.send; ok {
+			t.Fatalf("%s: expected slow client send channel to be closed", name)
+		}
+	}
+
+	c1 := addFull("t1", "m1", "member")
+	srv.sendTo(c1, proto.Frame{Type: "pong"})
+	checkDropped("sendTo", c1)
+
+	c2 := addFull("t2", "m2", "member")
+	srv.broadcastExcept(nil, proto.Frame{Type: "pong"})
+	checkDropped("broadcastExcept", c2)
+
+	c3 := addFull("t3", "m3", "admin")
+	srv.broadcastScopedExcept(nil, "ops", proto.Frame{Type: "pong"})
+	checkDropped("broadcastScopedExcept", c3)
+
+	c4 := addFull("t4", "m4", "member")
+	srv.broadcastMembersExcept(nil, []string{"m4"}, proto.Frame{Type: "pong"})
+	checkDropped("broadcastMembersExcept", c4)
+}
+
+func TestRenameChannelRejectsDuplicate(t *testing.T) {
+	st, err := OpenStore(t.TempDir(), "DupRename")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	srv := NewServer(st, "test", "", "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/ws"
+
+	if _, err := st.CreateChannel("alpha"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateChannel("beta"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.RenameChannel("beta", "ALPHA"); !errors.Is(err, ErrDuplicateChannel) {
+		t.Fatalf("expected ErrDuplicateChannel for case-insensitive dup, got %v", err)
+	}
+	if _, err := st.RenameChannel("beta", "BETA"); err != nil {
+		t.Fatalf("expected self-rename to succeed, got %v", err)
+	}
+
+	inv, _ := st.CreateInvite(1, time.Hour)
+	conn, _ := connectPeer(t, wsURL, "Admin", inv)
+	defer conn.Close()
+
+	if err := conn.WriteJSON(proto.Frame{Type: "channel.rename", ChannelID: "beta", Name: "alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	errF := readFrameType(t, conn, "error")
+	if errF.Code != "conflict" {
+		t.Fatalf("expected error code conflict, got %+v", errF)
+	}
+}
+
+func TestAppendMessageWithAttachmentsAtomic(t *testing.T) {
+	st, err := OpenStore(t.TempDir(), "AtomicAtt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	att, err := st.SaveAttachment("u1", "doc.txt", "text/plain", []byte("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`CREATE TRIGGER fail_msg_insert BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'boom'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = st.AppendMessageWithAttachments(proto.Message{
+		ChannelID:   "general",
+		SenderID:    "u1",
+		SenderName:  "Alice",
+		SenderType:  "human",
+		Body:        "with file",
+		Attachments: []proto.Attachment{att},
+	})
+	if err == nil {
+		t.Fatal("expected error from failing message insert trigger")
+	}
+
+	var linkedCh string
+	if err := st.db.QueryRow(`SELECT channel_id FROM attachments WHERE id = ?`, att.ID).Scan(&linkedCh); err != nil {
+		t.Fatal(err)
+	}
+	if linkedCh != "" {
+		t.Fatalf("expected attachment to remain unlinked after rollback, got channel_id=%q", linkedCh)
+	}
+}
+
+func TestDeleteChannelRemovesAttachmentsAndBlobs(t *testing.T) {
+	st, err := OpenStore(t.TempDir(), "DelChanAtt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := st.CreateChannel("temp"); err != nil {
+		t.Fatal(err)
+	}
+	attTemp, err := st.SaveAttachment("u1", "temp.txt", "text/plain", []byte("temp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	attKeep, err := st.SaveAttachment("u1", "keep.txt", "text/plain", []byte("keep"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessageWithAttachments(proto.Message{
+		ChannelID:   "temp",
+		SenderID:    "u1",
+		SenderName:  "Alice",
+		SenderType:  "human",
+		Body:        "temp file",
+		Attachments: []proto.Attachment{attTemp},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessageWithAttachments(proto.Message{
+		ChannelID:   "general",
+		SenderID:    "u1",
+		SenderName:  "Alice",
+		SenderType:  "human",
+		Body:        "keep file",
+		Attachments: []proto.Attachment{attKeep},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.DeleteChannel("temp"); err != nil {
+		t.Fatal(err)
+	}
+
+	var count int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM attachments WHERE id = ?`, attTemp.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("expected deleted channel attachment row to be removed, got count=%d", count)
+	}
+	if _, err := os.Stat(filepath.Join(st.DataDir(), "blobs", attTemp.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted channel blob to be removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(st.DataDir(), "blobs", attKeep.ID)); err != nil {
+		t.Fatalf("expected other channel blob to remain, stat err=%v", err)
+	}
+}
+
+func TestCreateInviteRejectsOverflowingExpiresHours(t *testing.T) {
+	st, err := OpenStore(t.TempDir(), "InviteExpiry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	srv := NewServer(st, "test", "adm-tok", "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, body := range []string{
+		`{"max_uses":1,"expires_hours":87601}`,
+		`{"max_uses":1,"expires_hours":999999999999}`,
+	} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/admin/invites", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer adm-tok")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("body=%s: expected 400 Bad Request, got %d", body, resp.StatusCode)
+		}
+	}
+
+	// Boundary value 87600 hours should be accepted.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/admin/invites", strings.NewReader(`{"max_uses":1,"expires_hours":87600}`))
+	req.Header.Set("Authorization", "Bearer adm-tok")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expires_hours=87600: expected 200 OK, got %d", resp.StatusCode)
+	}
+
+	// Store layer also enforces the cap.
+	if _, err := st.CreateInviteWithOpts(InviteOpts{MaxUses: 1, ExpiresIn: (maxInviteExpiresHours + 1) * time.Hour}); err == nil {
+		t.Fatal("expected CreateInviteWithOpts to reject expiry > maxInviteExpiresHours")
 	}
 }

@@ -321,6 +321,10 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "max_uses and expires_hours must be non-negative")
 		return
 	}
+	if req.ExpiresHours > maxInviteExpiresHours {
+		writeErr(w, http.StatusBadRequest, "expires_hours exceeds maximum (87600)")
+		return
+	}
 	code, err := s.store.CreateInviteWithOpts(InviteOpts{
 		MaxUses:      req.MaxUses,
 		ExpiresIn:    time.Duration(req.ExpiresHours) * time.Hour,
@@ -802,23 +806,22 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 			s.sendTo(c, proto.Frame{Type: "error", Code: "forbidden", ErrMessage: "cannot post to channel"})
 			return
 		}
-		atts, err := s.store.ValidateAndLinkAttachments(f.ChannelID, member.ID, f.Attachments)
-		if err != nil {
-			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_attachment", ErrMessage: err.Error()})
-			return
-		}
 		hopCount := max(0, min(f.HopCount, proto.MaxHopCount))
-		msg, err := s.store.AppendMessage(proto.Message{
+		msg, err := s.store.AppendMessageWithAttachments(proto.Message{
 			ChannelID:   f.ChannelID,
 			SenderID:    member.ID,
 			SenderName:  member.DisplayName,
 			SenderType:  senderType,
 			Body:        body,
-			Attachments: atts,
+			Attachments: f.Attachments,
 			ReplyTo:     f.ReplyTo,
 			HopCount:    hopCount,
 		})
 		if err != nil {
+			if errors.Is(err, ErrBadAttachment) {
+				s.sendTo(c, proto.Frame{Type: "error", Code: "bad_attachment", ErrMessage: strings.TrimPrefix(err.Error(), ErrBadAttachment.Error()+": ")})
+				return
+			}
 			s.sendTo(c, proto.Frame{Type: "error", Code: "store_error", ErrMessage: err.Error()})
 			return
 		}
@@ -900,7 +903,11 @@ func (s *Server) handleFrame(c *client, f proto.Frame) {
 			return
 		}
 		if _, err := s.store.RenameChannel(f.ChannelID, f.Name); err != nil {
-			s.sendTo(c, proto.Frame{Type: "error", Code: "bad_channel", ErrMessage: err.Error()})
+			code := "bad_channel"
+			if errors.Is(err, ErrDuplicateChannel) {
+				code = "conflict"
+			}
+			s.sendTo(c, proto.Frame{Type: "error", Code: code, ErrMessage: err.Error()})
 			return
 		}
 		s.broadcastChannelsSync()
@@ -988,14 +995,18 @@ func (s *Server) sendTo(c *client, f proto.Frame) {
 	}
 	// A client removed concurrently has its send channel closed under the write lock. Holding a read lock while
 	// checking that the client is still present prevents sending on a closed channel.
+	full := false
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if _, ok := s.clients[c]; !ok {
-		return
+	if _, ok := s.clients[c]; ok {
+		select {
+		case c.send <- data:
+		default:
+			full = true
+		}
 	}
-	select {
-	case c.send <- data:
-	default:
+	s.mu.RUnlock()
+	if full {
+		s.dropSlowClient(c)
 	}
 }
 
@@ -1035,8 +1046,8 @@ func (s *Server) broadcastExcept(skip *client, f proto.Frame) {
 	if err != nil {
 		return
 	}
+	var slow []*client
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	for c := range s.clients {
 		if c == skip {
 			continue
@@ -1044,7 +1055,12 @@ func (s *Server) broadcastExcept(skip *client, f proto.Frame) {
 		select {
 		case c.send <- data:
 		default:
+			slow = append(slow, c)
 		}
+	}
+	s.mu.RUnlock()
+	for _, c := range slow {
+		s.dropSlowClient(c)
 	}
 }
 
@@ -1061,8 +1077,8 @@ func (s *Server) broadcastScopedExcept(skip *client, roleScope string, f proto.F
 	if err != nil {
 		return
 	}
+	var slow []*client
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	for c := range s.clients {
 		if c == skip {
 			continue
@@ -1073,7 +1089,12 @@ func (s *Server) broadcastScopedExcept(skip *client, roleScope string, f proto.F
 		select {
 		case c.send <- data:
 		default:
+			slow = append(slow, c)
 		}
+	}
+	s.mu.RUnlock()
+	for _, c := range slow {
+		s.dropSlowClient(c)
 	}
 }
 
@@ -1090,8 +1111,8 @@ func (s *Server) broadcastMembersExcept(skip *client, memberIDs []string, f prot
 	for _, id := range memberIDs {
 		want[id] = struct{}{}
 	}
+	var slow []*client
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	for c := range s.clients {
 		if c == skip {
 			continue
@@ -1100,18 +1121,33 @@ func (s *Server) broadcastMembersExcept(skip *client, memberIDs []string, f prot
 			select {
 			case c.send <- data:
 			default:
+				slow = append(slow, c)
 			}
 		}
 	}
+	s.mu.RUnlock()
+	for _, c := range slow {
+		s.dropSlowClient(c)
+	}
+}
+
+func (s *Server) dropSlowClient(c *client) {
+	log.Printf("disconnecting slow client for member %s: send buffer full", c.member.ID)
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+	s.removeClient(c)
 }
 
 func (s *Server) removeClient(c *client) {
+	removed := false
 	stillOnline := false
 	s.mu.Lock()
 	if _, ok := s.clients[c]; ok {
 		delete(s.clients, c)
 		delete(s.tokens, c.token)
 		close(c.send)
+		removed = true
 	}
 	for other := range s.clients {
 		if other.member.ID == c.member.ID {
@@ -1120,7 +1156,7 @@ func (s *Server) removeClient(c *client) {
 		}
 	}
 	s.mu.Unlock()
-	if !stillOnline {
+	if removed && !stillOnline {
 		online := false
 		s.broadcastAll(proto.Frame{Type: "presence.update", MemberID: c.member.ID, Online: &online})
 	}
