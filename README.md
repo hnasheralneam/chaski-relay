@@ -7,14 +7,14 @@ Lightweight, single-binary, self-hosted group chat relay server for [Chaski](htt
 ### Option 1: Install the binary
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hnasheralneam/chaski-relay/main/install.sh | sh
+curl -fsSL https://mychaski.dev/relay/install.sh | sh
 chaski-relay serve --name "Cycling Club" --public-url https://chat.example.com --data ./relay-data
 ```
 
 ### Option 2: Run with Docker
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hnasheralneam/chaski-relay/main/install.sh | sh -s -- --docker
+curl -fsSL https://mychaski.dev/relay/install.sh | sh -s -- --docker
 docker compose up -d && docker compose logs -f
 ```
 

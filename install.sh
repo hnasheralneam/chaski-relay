@@ -2,8 +2,8 @@
 set -eu
 
 # Install chaski-relay binary (default) or set up the Docker container (--docker):
-#   curl -fsSL https://raw.githubusercontent.com/hnasheralneam/chaski-relay/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/hnasheralneam/chaski-relay/main/install.sh | sh -s -- --docker
+#   curl -fsSL https://mychaski.dev/relay/install.sh | sh
+#   curl -fsSL https://mychaski.dev/relay/install.sh | sh -s -- --docker
 
 REPO="${CHASKI_RELAY_REPO:-hnasheralneam/chaski-relay}"
 VERSION="${CHASKI_RELAY_VERSION:-latest}"
