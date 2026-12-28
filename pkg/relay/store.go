@@ -650,7 +650,8 @@ func (s *Store) ListChannelsForMembers(memberIDs []string) (map[string][]proto.C
 	}
 
 	lastSeqs := make(map[string]int64, len(allChannels))
-	seqRows, err := s.db.Query(`SELECT channel_id, MAX(seq) FROM messages GROUP BY channel_id`)
+	// One look into the index for each channel, however many messages there are.
+	seqRows, err := s.db.Query(`SELECT id, seq FROM (SELECT c.id, (SELECT MAX(m.seq) FROM messages m WHERE m.channel_id = c.id) AS seq FROM channels c) WHERE seq IS NOT NULL`)
 	if err != nil {
 		return nil, err
 	}
