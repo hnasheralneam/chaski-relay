@@ -8,7 +8,7 @@ set -eu
 REPO="${CHASKI_RELAY_REPO:-hnasheralneam/chaski-relay}"
 VERSION="${CHASKI_RELAY_VERSION:-latest}"
 INSTALL_DIR="${CHASKI_RELAY_INSTALL_DIR:-/usr/local/bin}"
-IMAGE="ghcr.io/${REPO}:latest"
+IMAGE="ghcr.io/${REPO}:${VERSION}"
 MODE="binary"
 
 for arg in "$@"; do
@@ -91,7 +91,9 @@ else
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'rm -rf "$TMP_DIR"; exit 130' INT
+trap 'rm -rf "$TMP_DIR"; exit 143' TERM
 TMP_BIN="${TMP_DIR}/chaski-relay"
 
 echo "Downloading ${URL}..."
@@ -106,8 +108,11 @@ fi
 WANT="$(awk -v f="$ASSET" '$2 == f { print $1 }' "${TMP_DIR}/SHA256SUMS")"
 if command -v sha256sum >/dev/null 2>&1; then
   GOT="$(sha256sum "$TMP_BIN" | cut -d ' ' -f 1)"
-else
+elif command -v shasum >/dev/null 2>&1; then
   GOT="$(shasum -a 256 "$TMP_BIN" | cut -d ' ' -f 1)"
+else
+  echo "error: sha256sum or shasum is required to verify checksum" >&2
+  exit 1
 fi
 if [ -z "$WANT" ] || [ "$WANT" != "$GOT" ]; then
   echo "error: checksum mismatch for ${ASSET}" >&2
