@@ -4,11 +4,9 @@ go 1.24
 
 require (
 	github.com/gorilla/websocket v1.5.3
-	github.com/hnasheralneam/chaski-relay/proto v0.1.0
+	github.com/hnasheralneam/chaski-relay/proto v0.2.0
 	modernc.org/sqlite v1.37.0
 )
-
-replace github.com/hnasheralneam/chaski-relay/proto => ./proto
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
