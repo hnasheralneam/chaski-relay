@@ -620,6 +620,7 @@ func TestSlowClientDisconnected(t *testing.T) {
 			token:  tok,
 			member: proto.Member{ID: id, Role: role},
 			send:   make(chan []byte, 1),
+			ready:  true,
 		}
 		c.send <- []byte(`{}`)
 		srv.mu.Lock()

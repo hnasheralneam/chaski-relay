@@ -115,6 +115,7 @@ type client struct {
 	member    proto.Member
 	token     string
 	send      chan []byte
+	ready     bool // protected by Server.mu; prevents broadcasts from preceding FrameReady
 	rateMu    sync.Mutex
 	msgTimes  []time.Time
 	ctrlTimes []time.Time
@@ -747,7 +748,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		c.writeLoop()
 	}()
 
-	s.sendTo(c, proto.Frame{
+	s.sendReady(c, proto.Frame{
 		Type:              proto.FrameReady,
 		MemberID:          member.ID,
 		SessionToken:      tok,
@@ -988,6 +989,29 @@ func (c *client) allowEphemeral() bool {
 	return c.allowEvent(&c.ephTimes, rateLimitEphemeral)
 }
 
+// sendReady enqueues FrameReady before marking the client ready for broadcasts,
+// guaranteeing ready is always the first post-auth frame on the wire.
+func (s *Server) sendReady(c *client, f proto.Frame) {
+	data, err := json.Marshal(f)
+	if err != nil {
+		return
+	}
+	full := false
+	s.mu.Lock()
+	if _, ok := s.clients[c]; ok {
+		select {
+		case c.send <- data:
+			c.ready = true
+		default:
+			full = true
+		}
+	}
+	s.mu.Unlock()
+	if full {
+		s.dropSlowClient(c)
+	}
+}
+
 func (s *Server) sendTo(c *client, f proto.Frame) {
 	data, err := json.Marshal(f)
 	if err != nil {
@@ -1019,6 +1043,9 @@ func (s *Server) broadcastChannelsSync() {
 	targets := make([]target, 0, len(s.clients))
 	memberIDs := make([]string, 0, len(s.clients))
 	for c := range s.clients {
+		if !c.ready {
+			continue
+		}
 		targets = append(targets, target{c: c, memberID: c.member.ID})
 		memberIDs = append(memberIDs, c.member.ID)
 	}
@@ -1049,7 +1076,7 @@ func (s *Server) broadcastExcept(skip *client, f proto.Frame) {
 	var slow []*client
 	s.mu.RLock()
 	for c := range s.clients {
-		if c == skip {
+		if c == skip || !c.ready {
 			continue
 		}
 		select {
@@ -1080,7 +1107,7 @@ func (s *Server) broadcastScopedExcept(skip *client, roleScope string, f proto.F
 	var slow []*client
 	s.mu.RLock()
 	for c := range s.clients {
-		if c == skip {
+		if c == skip || !c.ready {
 			continue
 		}
 		if !canAccessRoleScope(roleScope, c.member.Role, c.member.Roles) {
@@ -1114,7 +1141,7 @@ func (s *Server) broadcastMembersExcept(skip *client, memberIDs []string, f prot
 	var slow []*client
 	s.mu.RLock()
 	for c := range s.clients {
-		if c == skip {
+		if c == skip || !c.ready {
 			continue
 		}
 		if _, ok := want[c.member.ID]; ok {

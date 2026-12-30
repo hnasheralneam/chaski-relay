@@ -18,7 +18,7 @@ curl -fsSL https://mychaski.dev/relay/install.sh | sh -s -- --docker
 docker compose up -d && docker compose logs -f
 ```
 
-On first boot, `chaski-relay` creates `#general` and logs a ready-to-paste invite link (`chaski://...`). Paste that link into **Groups -> Join server** in Chaski.
+On first boot, `chaski-relay` creates `#general` and logs a ready-to-paste invite link (`chaski://...` for `https://`/`wss://` servers, or `ws://...` for local `http://`/`ws://` servers). Paste that link into **Groups -> Join server** in Chaski.
 
 ### Create additional invites
 
