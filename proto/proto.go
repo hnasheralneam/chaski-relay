@@ -97,6 +97,7 @@ type Member struct {
 	ID           string   `json:"id"`
 	DisplayName  string   `json:"display_name"`
 	Role         string   `json:"role"`
+	PubKey       string   `json:"pub_key,omitempty"`
 	Online       bool     `json:"online,omitempty"`
 	Verified     bool     `json:"verified,omitempty"`
 	ExternalUser string   `json:"external_user,omitempty"`

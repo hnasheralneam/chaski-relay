@@ -375,6 +375,7 @@ func (s *Store) UpsertMember(pub ed25519.PublicKey, displayName, inviteCode stri
 		}
 		existing.Roles = unmarshalStringSlice(rolesJSON)
 		existing.Verified = verified != 0
+		existing.PubKey = pubStr
 		// Only allow self-chosen display_name updates if the member is not org-verified.
 		if !existing.Verified && displayName != "" && displayName != existing.DisplayName {
 			if _, err := tx.Exec(`UPDATE members SET display_name = ? WHERE id = ?`, displayName, id); err != nil {
@@ -432,6 +433,7 @@ func (s *Store) UpsertMember(pub ed25519.PublicKey, displayName, inviteCode stri
 		ID:           id,
 		DisplayName:  displayName,
 		Role:         role,
+		PubKey:       pubStr,
 		Verified:     verified != 0,
 		ExternalUser: extUser,
 		Roles:        unmarshalStringSlice(invRolesJSON),
@@ -552,7 +554,7 @@ func (s *Store) IsMemberBanned(memberID string) (bool, error) {
 }
 
 func (s *Store) ListMembers() ([]proto.Member, error) {
-	rows, err := s.db.Query(`SELECT id, display_name, role, external_user, roles_json, verified FROM members WHERE banned_at = '' ORDER BY display_name`)
+	rows, err := s.db.Query(`SELECT id, pub_key, display_name, role, external_user, roles_json, verified FROM members WHERE banned_at = '' ORDER BY display_name`)
 	if err != nil {
 		return nil, err
 	}
@@ -562,7 +564,7 @@ func (s *Store) ListMembers() ([]proto.Member, error) {
 		var m proto.Member
 		var rolesJSON string
 		var verified int
-		if err := rows.Scan(&m.ID, &m.DisplayName, &m.Role, &m.ExternalUser, &rolesJSON, &verified); err != nil {
+		if err := rows.Scan(&m.ID, &m.PubKey, &m.DisplayName, &m.Role, &m.ExternalUser, &rolesJSON, &verified); err != nil {
 			return nil, err
 		}
 		m.Roles = unmarshalStringSlice(rolesJSON)
